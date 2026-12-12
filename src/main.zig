@@ -3,6 +3,7 @@ pub const dom = @import("dom/dom.zig");
 pub const js = @import("js/engine.zig");
 pub const page = @import("browser/page.zig");
 pub const cdp = @import("server/cdp.zig");
+pub const webdriver = @import("server/webdriver.zig");
 pub const render = @import("render/render.zig");
 pub const css = @import("render/css.zig");
 pub const fontmod = @import("render/font.zig");
@@ -97,6 +98,18 @@ pub fn main(init: std.process.Init) !void {
         var ow = out.writer(io, &obuf);
         try ow.interface.writeAll(png);
         try ow.interface.flush();
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "webdriver")) {
+        var port: u16 = 4444;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+                port = std.fmt.parseInt(u16, args[i + 1], 10) catch return error.InvalidPort;
+                i += 1;
+            }
+        }
+        try webdriver.serve(gpa, io, port);
         return;
     }
     if (std.mem.eql(u8, args[1], "serve")) {
