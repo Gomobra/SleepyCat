@@ -1,10 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 pub const dom = @import("dom/dom.zig");
 pub const js = @import("js/engine.zig");
 pub const page = @import("browser/page.zig");
 pub const cdp = @import("server/cdp.zig");
 pub const webdriver = @import("server/webdriver.zig");
 pub const display = @import("display/win32.zig");
+pub const x11 = @import("display/x11.zig");
 pub const render = @import("render/render.zig");
 pub const css = @import("render/css.zig");
 pub const fontmod = @import("render/font.zig");
@@ -115,7 +117,14 @@ pub fn main(init: std.process.Init) !void {
                 i += 1;
             }
         }
-        try display.run(gpa, io, args[2], gw, gh);
+        const backend_env = if (std.c.getenv("SLEEPYCAT_DISPLAY_BACKEND")) |p| std.mem.span(p) else "";
+        if (std.mem.eql(u8, backend_env, "x11")) {
+            try x11.run(gpa, io, args[2], gw, gh);
+        } else if (builtin.os.tag == .windows) {
+            try display.run(gpa, io, args[2], gw, gh);
+        } else if (builtin.os.tag == .linux) {
+            try x11.run(gpa, io, args[2], gw, gh);
+        } else return error.UnsupportedPlatform;
         return;
     }
     if (std.mem.eql(u8, args[1], "webdriver")) {

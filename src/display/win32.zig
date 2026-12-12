@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const page_mod = @import("../browser/page.zig");
 const dom = @import("../dom/dom.zig");
 const js = @import("../js/engine.zig");
+const input = @import("input.zig");
 
 const WNDPROC = *const fn (?*anyopaque, u32, usize, isize) callconv(.winapi) isize;
 const WNDCLASSEXW = extern struct {
@@ -93,22 +94,6 @@ fn renderFrame(state: *GuiState) void {
     _ = StretchDIBits(hdc, 0, 0, @intCast(fb.w), @intCast(fb.h), 0, 0, @intCast(fb.w), @intCast(fb.h), state.bgra.ptr, &bmi, 0, 0x00CC0020);
 }
 
-fn focusElement(state: *GuiState, node: *dom.Node) void {
-    const e = state.page.ensureEngine() catch return;
-    _ = js.setProperty(e, .{ .obj = e.global }, "__sleepycat_wd_el", state.page.wrapNode(node)) catch {};
-    _ = state.page.eval("(() => { try { globalThis.__sleepycat_wd_el.focus(); } catch (_) {} })()") catch {};
-}
-fn appendText(state: *GuiState, ch: u16) void {
-    var buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(@intCast(ch), &buf) catch return;
-    const s = buf[0..n];
-    const lit = std.json.Stringify.valueAlloc(state.alloc, s, .{}) catch return;
-    const expr = std.fmt.allocPrint(state.alloc, "(() => {{ const el = document.activeElement || document.body; if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {{ el.value = (el.value || '') + {s}; el.dispatchEvent(new Event('input', {{bubbles:true}})); }} }})()", .{lit}) catch return;
-    _ = state.page.eval(expr) catch {};
-}
-fn backspace(state: *GuiState) void {
-    _ = state.page.eval("(() => { const el = document.activeElement; if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) { el.value = (el.value || '').slice(0, -1); el.dispatchEvent(new Event('input', {bubbles:true})); } })()") catch {};
-}
 fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.winapi) isize {
     const state = g_state orelse return DefWindowProcW(hwnd, msg, wParam, lParam);
     switch (msg) {
@@ -131,7 +116,7 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
             const y: f64 = @floatFromInt(@as(i16, @intCast((lParam >> 16) & 0xFFFF)));
             if (state.page.elementAtPoint(x, y)) |hit| {
                 _ = state.page.dispatchOnNode(hit, "mousedown", true);
-                if (hit.kind == .element and (std.mem.eql(u8, hit.tag, "input") or std.mem.eql(u8, hit.tag, "textarea"))) focusElement(state, hit);
+                if (hit.kind == .element and (std.mem.eql(u8, hit.tag, "input") or std.mem.eql(u8, hit.tag, "textarea"))) input.focusElement(state.alloc, state.page, hit);
                 state.page.pumpWorkers();
                 renderFrame(state);
             }
@@ -158,7 +143,7 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
         },
         0x0100 => {
             if (wParam == 8) {
-                backspace(state);
+                input.backspace(state.alloc, state.page);
                 renderFrame(state);
             }
             return 0;
@@ -166,7 +151,7 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
         0x0102 => {
             const ch: u16 = @intCast(wParam);
             if (ch >= 32 and ch != 127) {
-                appendText(state, ch);
+                input.appendText(state.alloc, state.page, ch);
                 renderFrame(state);
             }
             return 0;

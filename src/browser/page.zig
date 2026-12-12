@@ -696,6 +696,7 @@ pub const Page = struct {
     blob_counter: u32 = 0,
     wasm_modules: std.ArrayList(*wasm.Module) = .empty,
     wasm_instances: std.ArrayList(*wasm.Instance) = .empty,
+    focused: ?*dom.Node = null,
     wasm_memories: std.ArrayList(*wasm.Memory) = .empty,
     wasm_tables: std.ArrayList(*wasm.Table) = .empty,
 
@@ -1456,6 +1457,16 @@ pub const Page = struct {
                     _ = js.callValue(e, l.cb, self.wrapNode(n), &.{ev}) catch |err| self.reportScriptError(err);
                 }
             }
+            if (std.fmt.allocPrint(self.alloc, "on{s}", .{type_name}) catch null) |nm| {
+                const wv = self.wrapNode(n);
+                if (wv == .obj and wv.obj.func == null) {
+                    if (wv.obj.props.get(nm)) |h| {
+                        if (h == .obj and h.obj.func != null) {
+                            _ = js.callValue(e, h, wv, &.{ev}) catch |err| self.reportScriptError(err);
+                        }
+                    }
+                }
+            }
             if (ev.obj.props.get("__stop")) |sv| {
                 if (sv == .bool and sv.bool) break;
             }
@@ -1552,6 +1563,16 @@ pub const Page = struct {
                 for (list.items) |l| {
                     if (!std.mem.eql(u8, l.type, type_name)) continue;
                     _ = js.callValue(e, l.cb, self.wrapNode(n), &.{ev}) catch |err| self.reportScriptError(err);
+                }
+            }
+            if (std.fmt.allocPrint(self.alloc, "on{s}", .{type_name}) catch null) |nm| {
+                const wv = self.wrapNode(n);
+                if (wv == .obj and wv.obj.func == null) {
+                    if (wv.obj.props.get(nm)) |h| {
+                        if (h == .obj and h.obj.func != null) {
+                            _ = js.callValue(e, h, wv, &.{ev}) catch |err| self.reportScriptError(err);
+                        }
+                    }
                 }
             }
             const stop_val = try js.getProperty(e, ev, "__stop");
@@ -2580,6 +2601,7 @@ fn docGet(page: *Page, doc: *dom.Node, e: *js.Engine, key: []const u8) ?js.Value
     }
     if (std.mem.eql(u8, key, "defaultView")) return .{ .obj = e.global };
     if (std.mem.eql(u8, key, "activeElement")) {
+        if (page.focused) |f| return page.wrapNode(f);
         if (findFirst(doc, "body")) |b| return page.wrapNode(b);
         return .null;
     }
@@ -3002,11 +3024,13 @@ fn domMethod(e: *js.Engine, func: *js.Object, this: js.Value, args: []const js.V
         return .undefined;
     }
     if (std.mem.eql(u8, name, "focus")) {
+        page.focused = node;
         _ = page.dispatchOnNode(node, "focus", false);
         _ = page.dispatchOnNode(node, "focusin", true);
         return .undefined;
     }
     if (std.mem.eql(u8, name, "blur")) {
+        if (page.focused == node) page.focused = null;
         _ = page.dispatchOnNode(node, "blur", false);
         _ = page.dispatchOnNode(node, "focusout", true);
         return .undefined;
