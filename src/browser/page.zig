@@ -4981,7 +4981,7 @@ fn jsToWVal(page: *Page, e: *js.Engine, v: js.Value, kind: wasm.ValType) wasm.WV
         },
         .f32 => wasm.WVal.f32v(@floatCast(js.toNumber(e, v) catch 0)),
         .f64 => wasm.WVal.f64v(js.toNumber(e, v) catch 0),
-        .funcref => blk: {
+        .funcref, .ref, .ref_null => blk: {
             if (v == .obj) {
                 const iv = js.getProperty(e, v, "__wasm_inst") catch .undefined;
                 if (iv == .num) {
@@ -5012,7 +5012,7 @@ fn wvalToJs(page: *Page, e: *js.Engine, v: wasm.WVal) js.Error!js.Value {
         .i64 => .{ .num = @floatFromInt(v.toI64()) },
         .f32 => .{ .num = v.toF32() },
         .f64 => .{ .num = v.f },
-        .funcref => if (v.is_null_ref or v.func_inst == null) .null else makeWasmFuncValue(page, e, v.func_inst.?, v.func_idx) catch .null,
+        .funcref, .ref, .ref_null => if (v.is_null_ref or v.func_inst == null) .null else makeWasmFuncValue(page, e, v.func_inst.?, v.func_idx) catch .null,
         .externref => .null,
         .v128 => .{ .num = @floatFromInt(v.i) },
     };
