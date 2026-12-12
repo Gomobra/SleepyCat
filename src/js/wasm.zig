@@ -10,6 +10,7 @@ pub const WVal = struct {
     kind: ValType = .i32,
     i: i64 = 0,
     f: f64 = 0,
+    v: [16]u8 = @splat(0),
     func_inst: ?*Instance = null,
     func_idx: u32 = 0,
     is_null_ref: bool = true,
@@ -31,6 +32,17 @@ pub const WVal = struct {
     }
     pub fn funcrefVal(inst: *Instance, idx: u32) WVal {
         return .{ .kind = .funcref, .func_inst = inst, .func_idx = idx, .is_null_ref = false };
+    }
+    pub fn v128v(bytes: [16]u8) WVal {
+        return .{ .kind = .v128, .v = bytes, .i = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) };
+    }
+    pub fn v128FromU128(x: u128) WVal {
+        var b: [16]u8 = undefined;
+        std.mem.writeInt(u128, &b, x, .little);
+        return v128v(b);
+    }
+    pub fn toU128(self: WVal) u128 {
+        return std.mem.readInt(u128, &self.v, .little);
     }
     pub fn toI32(self: WVal) i32 {
         return @truncate(self.i);
@@ -170,6 +182,7 @@ pub const Module = struct {
 };
 
 const MemArg = struct { align_: u32, offset: u64, mem_idx: u32 = 0 };
+const MemLane = struct { memarg: MemArg, lane: u32 };
 const CallIndirect = struct { type_idx: u32, table_idx: u32 };
 const Imm = union(enum) {
     none,
@@ -179,6 +192,8 @@ const Imm = union(enum) {
     f32v: f32,
     f64v: f64,
     memarg: MemArg,
+    mem_lane: MemLane,
+    bytes16: [16]u8,
     call_indirect: CallIndirect,
     pair: [2]u32,
     br_table: []u32,
@@ -271,6 +286,16 @@ fn parseBlockSig(r: *Reader, types: []const FuncType) Error!BlockSig {
     if (bt == -64) return .{};
     return .{ .params = 0, .results = 1 };
 }
+fn parseMemArg(r: *Reader) Error!MemArg {
+    var al = try r.uleb();
+    var mem_idx: u32 = 0;
+    if (al & 0x40 != 0) {
+        al &= ~@as(u64, 0x40);
+        mem_idx = @intCast(try r.uleb());
+    }
+    const off = try r.uleb();
+    return .{ .align_ = @intCast(al), .offset = off, .mem_idx = mem_idx };
+}
 const SeqResult = struct { instrs: []Instr, terminator: enum { end, else_ } };
 fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error!SeqResult {
     var out: std.ArrayList(Instr) = .empty;
@@ -351,6 +376,27 @@ fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error
             0xD0 => {
                 const ht = try r.sleb();
                 try out.append(alloc, .{ .op = op_byte, .imm = .{ .heap_type = @intCast(ht) } });
+            },
+            0xFD => {
+                const sub: u32 = @intCast(try r.uleb());
+                if (sub > 255) return error.InvalidWasm;
+                const op: u16 = 0x200 + @as(u16, @intCast(sub));
+                switch (sub) {
+                    0...11, 92, 93 => try out.append(alloc, .{ .op = op, .imm = .{ .memarg = try parseMemArg(r) } }),
+                    12, 13 => {
+                        const bs = try r.bytes(16);
+                        var b: [16]u8 = undefined;
+                        @memcpy(&b, bs);
+                        try out.append(alloc, .{ .op = op, .imm = .{ .bytes16 = b } });
+                    },
+                    21...34 => try out.append(alloc, .{ .op = op, .imm = .{ .u32v = try r.byte() } }),
+                    84...91 => {
+                        const ma = try parseMemArg(r);
+                        const lane = try r.byte();
+                        try out.append(alloc, .{ .op = op, .imm = .{ .mem_lane = .{ .memarg = ma, .lane = lane } } });
+                    },
+                    else => try out.append(alloc, .{ .op = op }),
+                }
             },
             0xFB => return error.InvalidWasm,
             0xFC => {
@@ -1027,6 +1073,10 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
             for (0..n) |i| t.elems.items[dst + i] = v;
             return .normal;
         },
+        0x200...0x2FF => {
+            try execSimd(f, instr);
+            return .normal;
+        },
         else => return trap(inst, "unsupported opcode"),
     }
 }
@@ -1491,6 +1541,798 @@ fn execNumeric(f: *Frame, op: u16) Error!void {
         else => return trap(inst, "unsupported opcode"),
     }
 }
+fn laneU(b: *const [16]u8, sz: usize, idx: usize) u64 {
+    var buf: [8]u8 = @splat(0);
+    @memcpy(buf[0..sz], b[idx * sz ..][0..sz]);
+    return std.mem.readInt(u64, &buf, .little);
+}
+fn laneI(b: *const [16]u8, sz: usize, idx: usize) i64 {
+    const u = laneU(b, sz, idx);
+    return switch (sz) {
+        1 => @as(i64, @as(i8, @bitCast(@as(u8, @intCast(u))))),
+        2 => @as(i64, @as(i16, @bitCast(@as(u16, @intCast(u))))),
+        4 => @as(i64, @as(i32, @bitCast(@as(u32, @intCast(u))))),
+        else => @bitCast(u),
+    };
+}
+fn setLaneU(b: *[16]u8, sz: usize, idx: usize, val: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, val, .little);
+    @memcpy(b[idx * sz ..][0..sz], buf[0..sz]);
+}
+fn laneF32(b: *const [16]u8, idx: usize) f32 {
+    return @bitCast(@as(u32, @intCast(laneU(b, 4, idx))));
+}
+fn laneF64(b: *const [16]u8, idx: usize) f64 {
+    return @bitCast(laneU(b, 8, idx));
+}
+fn setLaneF32(b: *[16]u8, idx: usize, x: f32) void {
+    setLaneU(b, 4, idx, @as(u64, @as(u32, @bitCast(x))));
+}
+fn setLaneF64(b: *[16]u8, idx: usize, x: f64) void {
+    setLaneU(b, 8, idx, @bitCast(@as(u64, @bitCast(x))));
+}
+fn popVec(f: *Frame) Error![16]u8 {
+    return (try pop(f)).v;
+}
+fn pushVec(f: *Frame, b: [16]u8) Error!void {
+    try push(f, WVal.v128v(b));
+}
+const IntBin = enum { add, sub, mul, min_s, min_u, max_s, max_u, add_sat_s, add_sat_u, sub_sat_s, sub_sat_u, avgr_u };
+const IntCmp = enum { eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u };
+const FloatBin = enum { add, sub, mul, div, min, max, pmin, pmax };
+const FloatCmp = enum { eq, ne, lt, gt, le, ge };
+fn clampLaneI(x: i128, bits: u7) i128 {
+    const lo: i128 = -(@as(i128, 1) << (bits - 1));
+    const hi: i128 = (@as(i128, 1) << (bits - 1)) - 1;
+    return std.math.clamp(x, lo, hi);
+}
+fn clampLaneU(x: i128, bits: u7) i128 {
+    const hi: i128 = (@as(i128, 1) << bits) - 1;
+    return std.math.clamp(x, 0, hi);
+}
+fn intBinary(f: *Frame, sz: usize, kind: IntBin) Error!void {
+    const b = try popVec(f);
+    const a = try popVec(f);
+    var out: [16]u8 = @splat(0);
+    const bits: u7 = @intCast(sz * 8);
+    for (0..16 / sz) |i| {
+        const au = laneU(&a, sz, i);
+        const bu = laneU(&b, sz, i);
+        const ai = laneI(&a, sz, i);
+        const bi = laneI(&b, sz, i);
+        const r: i128 = switch (kind) {
+            .add => @as(i128, ai) + bi,
+            .sub => @as(i128, ai) - bi,
+            .mul => @as(i128, ai) * bi,
+            .min_s => @as(i128, @min(ai, bi)),
+            .min_u => @as(i128, @min(au, bu)),
+            .max_s => @as(i128, @max(ai, bi)),
+            .max_u => @as(i128, @max(au, bu)),
+            .add_sat_s => clampLaneI(@as(i128, ai) + bi, bits),
+            .sub_sat_s => clampLaneI(@as(i128, ai) - bi, bits),
+            .add_sat_u => clampLaneU(@as(i128, au) + @as(i128, bu), bits),
+            .sub_sat_u => clampLaneU(@as(i128, au) - @as(i128, bu), bits),
+            .avgr_u => (@as(i128, au) + @as(i128, bu) + 1) >> 1,
+        };
+        setLaneU(&out, sz, i, @bitCast(@as(i64, @truncate(r))));
+    }
+    try pushVec(f, out);
+}
+fn intCompare(f: *Frame, sz: usize, kind: IntCmp) Error!void {
+    const b = try popVec(f);
+    const a = try popVec(f);
+    var out: [16]u8 = @splat(0);
+    for (0..16 / sz) |i| {
+        const au = laneU(&a, sz, i);
+        const bu = laneU(&b, sz, i);
+        const ai = laneI(&a, sz, i);
+        const bi = laneI(&b, sz, i);
+        const r = switch (kind) {
+            .eq => au == bu,
+            .ne => au != bu,
+            .lt_s => ai < bi,
+            .lt_u => au < bu,
+            .gt_s => ai > bi,
+            .gt_u => au > bu,
+            .le_s => ai <= bi,
+            .le_u => au <= bu,
+            .ge_s => ai >= bi,
+            .ge_u => au >= bu,
+        };
+        if (r) setLaneU(&out, sz, i, std.math.maxInt(u64));
+    }
+    try pushVec(f, out);
+}
+fn intUnary(f: *Frame, sz: usize, kind: enum { abs, neg, popcnt }) Error!void {
+    const a = try popVec(f);
+    var out: [16]u8 = @splat(0);
+    for (0..16 / sz) |i| {
+        const r: i128 = switch (kind) {
+            .abs => blk: {
+                const x: i128 = laneI(&a, sz, i);
+                break :blk if (x < 0) -x else x;
+            },
+            .neg => -@as(i128, laneI(&a, sz, i)),
+            .popcnt => @popCount(laneU(&a, sz, i)),
+        };
+        setLaneU(&out, sz, i, @bitCast(@as(i64, @truncate(r))));
+    }
+    try pushVec(f, out);
+}
+fn intShift(f: *Frame, sz: usize, kind: enum { shl, shr_s, shr_u }) Error!void {
+    const s = try popI32(f);
+    const a = try popVec(f);
+    const sh: u6 = @intCast(@as(u32, @bitCast(s)) & @as(u32, @intCast(sz * 8 - 1)));
+    var out: [16]u8 = @splat(0);
+    for (0..16 / sz) |i| {
+        const au = laneU(&a, sz, i);
+        const r: u64 = switch (kind) {
+            .shl => au << sh,
+            .shr_u => au >> sh,
+            .shr_s => @bitCast(@as(i64, @bitCast(au)) >> sh),
+        };
+        setLaneU(&out, sz, i, r);
+    }
+    try pushVec(f, out);
+}
+fn intAllTrue(f: *Frame, sz: usize) Error!void {
+    const a = try popVec(f);
+    var all = true;
+    for (0..16 / sz) |i| {
+        if (laneU(&a, sz, i) == 0) all = false;
+    }
+    try push(f, WVal.i32v(if (all) 1 else 0));
+}
+fn intBitmask(f: *Frame, sz: usize) Error!void {
+    const a = try popVec(f);
+    const top: u6 = @intCast(sz * 8 - 1);
+    var m: u32 = 0;
+    for (0..16 / sz) |i| {
+        if (((laneU(&a, sz, i) >> top) & 1) != 0) m |= @as(u32, 1) << @intCast(i);
+    }
+    try push(f, WVal.i32v(@bitCast(m)));
+}
+fn execNarrow(f: *Frame, dst_sz: usize, signed: bool) Error!void {
+    const b = try popVec(f);
+    const a = try popVec(f);
+    const src_sz = dst_sz * 2;
+    const half = 16 / dst_sz / 2;
+    const bits: u7 = @intCast(dst_sz * 8);
+    var out: [16]u8 = @splat(0);
+    for (0..16 / dst_sz) |i| {
+        const src: *const [16]u8 = if (i < half) &a else &b;
+        const si = i % half;
+        const r: i128 = if (signed) clampLaneI(laneI(src, src_sz, si), bits) else clampLaneU(laneU(src, src_sz, si), bits);
+        setLaneU(&out, dst_sz, i, @bitCast(@as(i64, @truncate(r))));
+    }
+    try pushVec(f, out);
+}
+fn execExtend(f: *Frame, src_sz: usize, high: bool, signed: bool) Error!void {
+    const a = try popVec(f);
+    const dst_sz = src_sz * 2;
+    const lanes = 16 / src_sz;
+    const start: usize = if (high) lanes / 2 else 0;
+    var out: [16]u8 = @splat(0);
+    for (0..16 / dst_sz) |i| {
+        const v: i128 = if (signed) laneI(&a, src_sz, start + i) else laneU(&a, src_sz, start + i);
+        setLaneU(&out, dst_sz, i, @bitCast(@as(i64, @truncate(v))));
+    }
+    try pushVec(f, out);
+}
+fn execExtmul(f: *Frame, src_sz: usize, high: bool, signed: bool) Error!void {
+    const b = try popVec(f);
+    const a = try popVec(f);
+    const dst_sz = src_sz * 2;
+    const lanes = 16 / src_sz;
+    const start: usize = if (high) lanes / 2 else 0;
+    var out: [16]u8 = @splat(0);
+    for (0..16 / dst_sz) |i| {
+        const av: i128 = if (signed) laneI(&a, src_sz, start + i) else laneU(&a, src_sz, start + i);
+        const bv: i128 = if (signed) laneI(&b, src_sz, start + i) else laneU(&b, src_sz, start + i);
+        setLaneU(&out, dst_sz, i, @bitCast(@as(i64, @truncate(av * bv))));
+    }
+    try pushVec(f, out);
+}
+fn execExtaddPairwise(f: *Frame, src_sz: usize, signed: bool) Error!void {
+    const a = try popVec(f);
+    const dst_sz = src_sz * 2;
+    var out: [16]u8 = @splat(0);
+    for (0..16 / dst_sz) |i| {
+        const x: i128 = if (signed) laneI(&a, src_sz, 2 * i) else laneU(&a, src_sz, 2 * i);
+        const y: i128 = if (signed) laneI(&a, src_sz, 2 * i + 1) else laneU(&a, src_sz, 2 * i + 1);
+        setLaneU(&out, dst_sz, i, @bitCast(@as(i64, @truncate(x + y))));
+    }
+    try pushVec(f, out);
+}
+fn floatUnary(f: *Frame, is64: bool, kind: enum { abs, neg, ceil, floor, trunc, nearest, sqrt }) Error!void {
+    const a = try popVec(f);
+    var out: [16]u8 = @splat(0);
+    if (is64) {
+        for (0..2) |i| {
+            const x = laneF64(&a, i);
+            const r: f64 = switch (kind) {
+                .abs => @bitCast(laneU(&a, 8, i) & 0x7FFF_FFFF_FFFF_FFFF),
+                .neg => @bitCast(laneU(&a, 8, i) ^ @as(u64, 0x8000_0000_0000_0000)),
+                .ceil => @ceil(x),
+                .floor => @floor(x),
+                .trunc => @trunc(x),
+                .nearest => nearest(x),
+                .sqrt => @sqrt(x),
+            };
+            setLaneF64(&out, i, r);
+        }
+    } else {
+        for (0..4) |i| {
+            const x = laneF32(&a, i);
+            const r: f32 = switch (kind) {
+                .abs => @bitCast(@as(u32, @intCast(laneU(&a, 4, i))) & 0x7FFF_FFFF),
+                .neg => @bitCast(@as(u32, @intCast(laneU(&a, 4, i))) ^ @as(u32, 0x8000_0000)),
+                .ceil => @ceil(x),
+                .floor => @floor(x),
+                .trunc => @trunc(x),
+                .nearest => @floatCast(nearest(@as(f64, x))),
+                .sqrt => @sqrt(x),
+            };
+            setLaneF32(&out, i, r);
+        }
+    }
+    try pushVec(f, out);
+}
+fn floatBinary(f: *Frame, is64: bool, kind: FloatBin) Error!void {
+    const b = try popVec(f);
+    const a = try popVec(f);
+    var out: [16]u8 = @splat(0);
+    if (is64) {
+        for (0..2) |i| {
+            const x = laneF64(&a, i);
+            const y = laneF64(&b, i);
+            const r: f64 = switch (kind) {
+                .add => x + y,
+                .sub => x - y,
+                .mul => x * y,
+                .div => x / y,
+                .min => fmin(x, y),
+                .max => fmax(x, y),
+                .pmin => if (y < x) y else x,
+                .pmax => if (x < y) y else x,
+            };
+            setLaneF64(&out, i, r);
+        }
+    } else {
+        for (0..4) |i| {
+            const x = laneF32(&a, i);
+            const y = laneF32(&b, i);
+            const r: f32 = switch (kind) {
+                .add => x + y,
+                .sub => x - y,
+                .mul => x * y,
+                .div => x / y,
+                .min => @floatCast(fmin(@as(f64, x), @as(f64, y))),
+                .max => @floatCast(fmax(@as(f64, x), @as(f64, y))),
+                .pmin => if (y < x) y else x,
+                .pmax => if (x < y) y else x,
+            };
+            setLaneF32(&out, i, r);
+        }
+    }
+    try pushVec(f, out);
+}
+fn floatCompare(f: *Frame, is64: bool, kind: FloatCmp) Error!void {
+    const b = try popVec(f);
+    const a = try popVec(f);
+    var out: [16]u8 = @splat(0);
+    if (is64) {
+        for (0..2) |i| {
+            const x = laneF64(&a, i);
+            const y = laneF64(&b, i);
+            const r = switch (kind) {
+                .eq => x == y,
+                .ne => x != y,
+                .lt => x < y,
+                .gt => x > y,
+                .le => x <= y,
+                .ge => x >= y,
+            };
+            if (r) setLaneU(&out, 8, i, std.math.maxInt(u64));
+        }
+    } else {
+        for (0..4) |i| {
+            const x = laneF32(&a, i);
+            const y = laneF32(&b, i);
+            const r = switch (kind) {
+                .eq => x == y,
+                .ne => x != y,
+                .lt => x < y,
+                .gt => x > y,
+                .le => x <= y,
+                .ge => x >= y,
+            };
+            if (r) setLaneU(&out, 4, i, std.math.maxInt(u64));
+        }
+    }
+    try pushVec(f, out);
+}
+fn truncSatI32(x: f64) u32 {
+    if (std.math.isNan(x)) return 0;
+    const t = std.math.clamp(@trunc(x), -2147483648.0, 2147483647.0);
+    return @bitCast(@as(i32, @intFromFloat(t)));
+}
+fn truncSatU32(x: f64) u32 {
+    if (std.math.isNan(x)) return 0;
+    const t = std.math.clamp(@trunc(x), 0, 4294967295.0);
+    return @intFromFloat(t);
+}
+fn cmpKind(idx: u32) IntCmp {
+    return switch (idx) {
+        0 => .eq,
+        1 => .ne,
+        2 => .lt_s,
+        3 => .lt_u,
+        4 => .gt_s,
+        5 => .gt_u,
+        6 => .le_s,
+        7 => .le_u,
+        8 => .ge_s,
+        else => .ge_u,
+    };
+}
+fn i64CmpKind(idx: u32) IntCmp {
+    return switch (idx) {
+        0 => .eq,
+        1 => .ne,
+        2 => .lt_s,
+        3 => .gt_s,
+        4 => .le_s,
+        else => .ge_s,
+    };
+}
+fn floatCmpKind(idx: u32) FloatCmp {
+    return switch (idx) {
+        0 => .eq,
+        1 => .ne,
+        2 => .lt,
+        3 => .gt,
+        4 => .le,
+        else => .ge,
+    };
+}
+fn laneMemSize(sub: u32) usize {
+    return switch (sub) {
+        85, 89 => 2,
+        86, 90 => 4,
+        87, 91 => 8,
+        else => 1,
+    };
+}
+fn execSimd(f: *Frame, instr: Instr) Error!void {
+    const inst = f.inst;
+    const sub: u32 = instr.op - 0x200;
+    switch (sub) {
+        0 => {
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, 16);
+            var out: [16]u8 = undefined;
+            @memcpy(&out, bs);
+            try pushVec(f, out);
+        },
+        1, 2 => {
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, 8);
+            var src: [16]u8 = @splat(0);
+            @memcpy(src[0..8], bs);
+            var out: [16]u8 = @splat(0);
+            for (0..8) |i| {
+                const r: i128 = if (sub == 1) laneI(&src, 1, i) else laneU(&src, 1, i);
+                setLaneU(&out, 2, i, @bitCast(@as(i64, @truncate(r))));
+            }
+            try pushVec(f, out);
+        },
+        3, 4 => {
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, 8);
+            var src: [16]u8 = @splat(0);
+            @memcpy(src[0..8], bs);
+            var out: [16]u8 = @splat(0);
+            for (0..4) |i| {
+                const r: i128 = if (sub == 3) laneI(&src, 2, i) else laneU(&src, 2, i);
+                setLaneU(&out, 4, i, @bitCast(@as(i64, @truncate(r))));
+            }
+            try pushVec(f, out);
+        },
+        5, 6 => {
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, 8);
+            var src: [16]u8 = @splat(0);
+            @memcpy(src[0..8], bs);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| {
+                const r: i128 = if (sub == 5) laneI(&src, 4, i) else laneU(&src, 4, i);
+                setLaneU(&out, 8, i, @bitCast(@as(i64, @truncate(r))));
+            }
+            try pushVec(f, out);
+        },
+        7, 8, 9, 10 => {
+            const sz: usize = @as(usize, 1) << @intCast(sub - 7);
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, sz);
+            var src: [16]u8 = @splat(0);
+            @memcpy(src[0..sz], bs);
+            const v = laneU(&src, sz, 0);
+            var out: [16]u8 = @splat(0);
+            for (0..16 / sz) |i| setLaneU(&out, sz, i, v);
+            try pushVec(f, out);
+        },
+        11 => {
+            const vec = try popVec(f);
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, 16);
+            @memcpy(bs, &vec);
+        },
+        12 => try pushVec(f, instr.imm.bytes16),
+        13 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = undefined;
+            for (0..16) |i| {
+                const idx = instr.imm.bytes16[i];
+                if (idx >= 32) return trap(inst, "invalid lane index");
+                out[i] = if (idx < 16) a[idx] else b[idx - 16];
+            }
+            try pushVec(f, out);
+        },
+        14 => {
+            const idxv = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..16) |i| {
+                if (idxv[i] < 16) out[i] = a[idxv[i]];
+            }
+            try pushVec(f, out);
+        },
+        15, 16, 17 => {
+            const sz: usize = @as(usize, 1) << @intCast(sub - 15);
+            const v = try popU32(f);
+            var out: [16]u8 = @splat(0);
+            for (0..16 / sz) |i| setLaneU(&out, sz, i, v);
+            try pushVec(f, out);
+        },
+        18 => {
+            const v = try popU64(f);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| setLaneU(&out, 8, i, v);
+            try pushVec(f, out);
+        },
+        19 => {
+            const x = try popF32(f);
+            var out: [16]u8 = @splat(0);
+            for (0..4) |i| setLaneF32(&out, i, x);
+            try pushVec(f, out);
+        },
+        20 => {
+            const x = try popF64(f);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| setLaneF64(&out, i, x);
+            try pushVec(f, out);
+        },
+        21, 22, 24, 25, 27, 29, 31, 33 => {
+            const lane = instr.imm.u32v;
+            const a = try popVec(f);
+            const sz: usize = switch (sub) {
+                21, 22 => 1,
+                24, 25 => 2,
+                27, 31 => 4,
+                else => 8,
+            };
+            if (lane >= 16 / sz) return trap(inst, "invalid lane index");
+            switch (sub) {
+                21 => try push(f, WVal.i32v(@intCast(laneI(&a, 1, lane)))),
+                22 => try push(f, WVal.i32v(@intCast(laneU(&a, 1, lane)))),
+                24 => try push(f, WVal.i32v(@intCast(laneI(&a, 2, lane)))),
+                25 => try push(f, WVal.i32v(@intCast(laneU(&a, 2, lane)))),
+                27 => try push(f, WVal.i32v(@bitCast(@as(u32, @intCast(laneU(&a, 4, lane)))))),
+                29 => try push(f, WVal.i64v(@bitCast(laneU(&a, 8, lane)))),
+                31 => try push(f, WVal.f32v(laneF32(&a, lane))),
+                else => try push(f, WVal.f64v(laneF64(&a, lane))),
+            }
+        },
+        23, 26, 28, 30, 32, 34 => {
+            const lane = instr.imm.u32v;
+            const scalar_val = try pop(f);
+            var a = try popVec(f);
+            const sz: usize = switch (sub) {
+                23 => 1,
+                26 => 2,
+                28, 32 => 4,
+                else => 8,
+            };
+            if (lane >= 16 / sz) return trap(inst, "invalid lane index");
+            switch (sub) {
+                23, 26, 28 => setLaneU(&a, sz, lane, scalar_val.toU32()),
+                30 => setLaneU(&a, 8, lane, scalar_val.toU64()),
+                32 => setLaneF32(&a, lane, scalar_val.toF32()),
+                else => setLaneF64(&a, lane, scalar_val.f),
+            }
+            try pushVec(f, a);
+        },
+        35...44 => try intCompare(f, 1, cmpKind(sub - 35)),
+        45...54 => try intCompare(f, 2, cmpKind(sub - 45)),
+        55...64 => try intCompare(f, 4, cmpKind(sub - 55)),
+        65...70 => try floatCompare(f, false, floatCmpKind(sub - 65)),
+        71...76 => try floatCompare(f, true, floatCmpKind(sub - 71)),
+        77 => {
+            var a = try popVec(f);
+            for (&a) |*x| x.* = ~x.*;
+            try pushVec(f, a);
+        },
+        78 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = undefined;
+            for (0..16) |i| out[i] = a[i] & b[i];
+            try pushVec(f, out);
+        },
+        79 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = undefined;
+            for (0..16) |i| out[i] = a[i] & ~b[i];
+            try pushVec(f, out);
+        },
+        80 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = undefined;
+            for (0..16) |i| out[i] = a[i] | b[i];
+            try pushVec(f, out);
+        },
+        81 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = undefined;
+            for (0..16) |i| out[i] = a[i] ^ b[i];
+            try pushVec(f, out);
+        },
+        82 => {
+            const c = try popVec(f);
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = undefined;
+            for (0..16) |i| out[i] = (a[i] & c[i]) | (b[i] & ~c[i]);
+            try pushVec(f, out);
+        },
+        83 => {
+            const a = try popVec(f);
+            var any = false;
+            for (a) |x| {
+                if (x != 0) any = true;
+            }
+            try push(f, WVal.i32v(if (any) 1 else 0));
+        },
+        84...87 => {
+            const ml = instr.imm.mem_lane;
+            const sz = laneMemSize(sub);
+            if (ml.lane >= 16 / sz) return trap(inst, "invalid lane index");
+            var vec = try popVec(f);
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, ml.memarg, addr, sz);
+            var src: [16]u8 = @splat(0);
+            @memcpy(src[0..sz], bs);
+            setLaneU(&vec, sz, ml.lane, laneU(&src, sz, 0));
+            try pushVec(f, vec);
+        },
+        88...91 => {
+            const ml = instr.imm.mem_lane;
+            const sz = laneMemSize(sub);
+            if (ml.lane >= 16 / sz) return trap(inst, "invalid lane index");
+            const vec = try popVec(f);
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, ml.memarg, addr, sz);
+            @memcpy(bs, vec[ml.lane * sz ..][0..sz]);
+        },
+        92, 93 => {
+            const n: usize = if (sub == 92) 4 else 8;
+            const addr = try popAddr(f);
+            const bs = try loadBytes(f, instr.imm.memarg, addr, n);
+            var out: [16]u8 = @splat(0);
+            @memcpy(out[0..n], bs);
+            try pushVec(f, out);
+        },
+        94 => {
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| setLaneF32(&out, i, @floatCast(laneF64(&a, i)));
+            try pushVec(f, out);
+        },
+        95 => {
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| setLaneF64(&out, i, @as(f64, laneF32(&a, i)));
+            try pushVec(f, out);
+        },
+        96 => try intUnary(f, 1, .abs),
+        97 => try intUnary(f, 1, .neg),
+        98 => try intUnary(f, 1, .popcnt),
+        99 => try intAllTrue(f, 1),
+        100 => try intBitmask(f, 1),
+        101 => try execNarrow(f, 1, true),
+        102 => try execNarrow(f, 1, false),
+        103 => try floatUnary(f, false, .ceil),
+        104 => try floatUnary(f, false, .floor),
+        105 => try floatUnary(f, false, .trunc),
+        106 => try floatUnary(f, false, .nearest),
+        107 => try intShift(f, 1, .shl),
+        108 => try intShift(f, 1, .shr_s),
+        109 => try intShift(f, 1, .shr_u),
+        110 => try intBinary(f, 1, .add),
+        111 => try intBinary(f, 1, .add_sat_s),
+        112 => try intBinary(f, 1, .add_sat_u),
+        113 => try intBinary(f, 1, .sub),
+        114 => try intBinary(f, 1, .sub_sat_s),
+        115 => try intBinary(f, 1, .sub_sat_u),
+        116 => try floatUnary(f, true, .ceil),
+        117 => try floatUnary(f, true, .floor),
+        118 => try intBinary(f, 1, .min_s),
+        119 => try intBinary(f, 1, .min_u),
+        120 => try intBinary(f, 1, .max_s),
+        121 => try intBinary(f, 1, .max_u),
+        122 => try floatUnary(f, true, .trunc),
+        123 => try intBinary(f, 1, .avgr_u),
+        124 => try execExtaddPairwise(f, 1, true),
+        125 => try execExtaddPairwise(f, 1, false),
+        126 => try execExtaddPairwise(f, 2, true),
+        127 => try execExtaddPairwise(f, 2, false),
+        128 => try intUnary(f, 2, .abs),
+        129 => try intUnary(f, 2, .neg),
+        130 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..8) |i| {
+                const prod: i128 = @as(i128, laneI(&a, 2, i)) * laneI(&b, 2, i);
+                const q = clampLaneI((prod + (1 << 14)) >> 15, 15 + 1);
+                setLaneU(&out, 2, i, @bitCast(@as(i64, @truncate(q))));
+            }
+            try pushVec(f, out);
+        },
+        131 => try intAllTrue(f, 2),
+        132 => try intBitmask(f, 2),
+        133 => try execNarrow(f, 2, true),
+        134 => try execNarrow(f, 2, false),
+        135 => try execExtend(f, 1, false, true),
+        136 => try execExtend(f, 1, true, true),
+        137 => try execExtend(f, 1, false, false),
+        138 => try execExtend(f, 1, true, false),
+        139 => try intShift(f, 2, .shl),
+        140 => try intShift(f, 2, .shr_s),
+        141 => try intShift(f, 2, .shr_u),
+        142 => try intBinary(f, 2, .add),
+        143 => try intBinary(f, 2, .add_sat_s),
+        144 => try intBinary(f, 2, .add_sat_u),
+        145 => try intBinary(f, 2, .sub),
+        146 => try intBinary(f, 2, .sub_sat_s),
+        147 => try intBinary(f, 2, .sub_sat_u),
+        148 => try floatUnary(f, true, .nearest),
+        149 => try intBinary(f, 2, .mul),
+        150 => try intBinary(f, 2, .min_s),
+        151 => try intBinary(f, 2, .min_u),
+        152 => try intBinary(f, 2, .max_s),
+        153 => try intBinary(f, 2, .max_u),
+        155 => try intBinary(f, 2, .avgr_u),
+        156 => try execExtmul(f, 1, false, true),
+        157 => try execExtmul(f, 1, true, true),
+        158 => try execExtmul(f, 1, false, false),
+        159 => try execExtmul(f, 1, true, false),
+        160 => try intUnary(f, 4, .abs),
+        161 => try intUnary(f, 4, .neg),
+        163 => try intAllTrue(f, 4),
+        164 => try intBitmask(f, 4),
+        167 => try execExtend(f, 2, false, true),
+        168 => try execExtend(f, 2, true, true),
+        169 => try execExtend(f, 2, false, false),
+        170 => try execExtend(f, 2, true, false),
+        171 => try intShift(f, 4, .shl),
+        172 => try intShift(f, 4, .shr_s),
+        173 => try intShift(f, 4, .shr_u),
+        174 => try intBinary(f, 4, .add),
+        177 => try intBinary(f, 4, .sub),
+        181 => try intBinary(f, 4, .mul),
+        182 => try intBinary(f, 4, .min_s),
+        183 => try intBinary(f, 4, .min_u),
+        184 => try intBinary(f, 4, .max_s),
+        185 => try intBinary(f, 4, .max_u),
+        186 => {
+            const b = try popVec(f);
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..4) |i| {
+                const r: i128 = @as(i128, laneI(&a, 2, 2 * i)) * laneI(&b, 2, 2 * i) + @as(i128, laneI(&a, 2, 2 * i + 1)) * laneI(&b, 2, 2 * i + 1);
+                setLaneU(&out, 4, i, @bitCast(@as(i64, @truncate(r))));
+            }
+            try pushVec(f, out);
+        },
+        188 => try execExtmul(f, 2, false, true),
+        189 => try execExtmul(f, 2, true, true),
+        190 => try execExtmul(f, 2, false, false),
+        191 => try execExtmul(f, 2, true, false),
+        192 => try intUnary(f, 8, .abs),
+        193 => try intUnary(f, 8, .neg),
+        195 => try intAllTrue(f, 8),
+        196 => try intBitmask(f, 8),
+        199 => try execExtend(f, 4, false, true),
+        200 => try execExtend(f, 4, true, true),
+        201 => try execExtend(f, 4, false, false),
+        202 => try execExtend(f, 4, true, false),
+        203 => try intShift(f, 8, .shl),
+        204 => try intShift(f, 8, .shr_s),
+        205 => try intShift(f, 8, .shr_u),
+        206 => try intBinary(f, 8, .add),
+        209 => try intBinary(f, 8, .sub),
+        213 => try intBinary(f, 8, .mul),
+        214...219 => try intCompare(f, 8, i64CmpKind(sub - 214)),
+        220 => try execExtmul(f, 4, false, true),
+        221 => try execExtmul(f, 4, true, true),
+        222 => try execExtmul(f, 4, false, false),
+        223 => try execExtmul(f, 4, true, false),
+        224 => try floatUnary(f, false, .abs),
+        225 => try floatUnary(f, false, .neg),
+        227 => try floatUnary(f, false, .sqrt),
+        228 => try floatBinary(f, false, .add),
+        229 => try floatBinary(f, false, .sub),
+        230 => try floatBinary(f, false, .mul),
+        231 => try floatBinary(f, false, .div),
+        232 => try floatBinary(f, false, .min),
+        233 => try floatBinary(f, false, .max),
+        234 => try floatBinary(f, false, .pmin),
+        235 => try floatBinary(f, false, .pmax),
+        236 => try floatUnary(f, true, .abs),
+        237 => try floatUnary(f, true, .neg),
+        239 => try floatUnary(f, true, .sqrt),
+        240 => try floatBinary(f, true, .add),
+        241 => try floatBinary(f, true, .sub),
+        242 => try floatBinary(f, true, .mul),
+        243 => try floatBinary(f, true, .div),
+        244 => try floatBinary(f, true, .min),
+        245 => try floatBinary(f, true, .max),
+        246 => try floatBinary(f, true, .pmin),
+        247 => try floatBinary(f, true, .pmax),
+        248, 249 => {
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..4) |i| {
+                const x = laneF32(&a, i);
+                setLaneU(&out, 4, i, if (sub == 248) truncSatI32(@as(f64, x)) else truncSatU32(@as(f64, x)));
+            }
+            try pushVec(f, out);
+        },
+        250, 251 => {
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..4) |i| {
+                if (sub == 250) setLaneF32(&out, i, @as(f32, @floatFromInt(@as(i32, @bitCast(@as(u32, @intCast(laneU(&a, 4, i)))))))) else setLaneF32(&out, i, @as(f32, @floatFromInt(@as(u32, @intCast(laneU(&a, 4, i))))));
+            }
+            try pushVec(f, out);
+        },
+        252, 253 => {
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| {
+                const x = laneF64(&a, i);
+                setLaneU(&out, 4, i, if (sub == 252) truncSatI32(x) else truncSatU32(x));
+            }
+            try pushVec(f, out);
+        },
+        254, 255 => {
+            const a = try popVec(f);
+            var out: [16]u8 = @splat(0);
+            for (0..2) |i| {
+                if (sub == 254) setLaneF64(&out, i, @as(f64, @floatFromInt(@as(i32, @bitCast(@as(u32, @intCast(laneU(&a, 4, i)))))))) else setLaneF64(&out, i, @as(f64, @floatFromInt(@as(u32, @intCast(laneU(&a, 4, i))))));
+            }
+            try pushVec(f, out);
+        },
+        else => return trap(inst, "unsupported SIMD opcode"),
+    }
+}
 fn popU64(f: *Frame) Error!u64 {
     return (try pop(f)).toU64();
 }
@@ -1644,6 +2486,24 @@ fn tSection(alloc: std.mem.Allocator, out: *std.ArrayList(u8), id: u8, payload: 
     try tUleb(out, alloc, payload.len);
     try out.appendSlice(alloc, payload);
 }
+fn tSimdOp(out: *std.ArrayList(u8), alloc: std.mem.Allocator, sub: u32) !void {
+    try out.append(alloc, 0xFD);
+    try tUleb(out, alloc, sub);
+}
+fn tCodeFunc(code: *std.ArrayList(u8), alloc: std.mem.Allocator, body: []const u8) !void {
+    try tUleb(code, alloc, body.len);
+    try code.appendSlice(alloc, body);
+}
+fn tI32Lanes(vals: [4]i32) [16]u8 {
+    var b: [16]u8 = undefined;
+    for (vals, 0..) |v, i| std.mem.writeInt(i32, b[i * 4 ..][0..4], v, .little);
+    return b;
+}
+fn tF32Lanes(vals: [4]f32) [16]u8 {
+    var b: [16]u8 = undefined;
+    for (vals, 0..) |v, i| std.mem.writeInt(u32, b[i * 4 ..][0..4], @bitCast(v), .little);
+    return b;
+}
 fn tModule(alloc: std.mem.Allocator) !std.ArrayList(u8) {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(alloc, "\x00asm\x01\x00\x00\x00");
@@ -1752,4 +2612,247 @@ test "wasm host import" {
     const res = try callFunc(a, inst2, 1, &.{WVal.i32v(41)});
     try std.testing.expectEqual(@as(i32, 42), res[0].toI32());
     try std.testing.expectEqual(@as(i32, 1), counter.calls);
+}
+test "wasm simd arithmetic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        5,
+        0x60, 2, 0x7B, 0x7B, 1, 0x7B,
+        0x60, 1, 0x7F, 1, 0x7B,
+        0x60, 1, 0x7B, 1, 0x7F,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7D, 1, 0x7D,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 9, 0, 1, 2, 0, 3, 0, 0, 4, 0 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 9);
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x20, 1 });
+        try tSimdOp(&b, a, 174);
+        try b.append(a, 0x0B);
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0 });
+        try tSimdOp(&b, a, 17);
+        try b.append(a, 0x0B);
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0 });
+        try tSimdOp(&b, a, 27);
+        try b.append(a, 2);
+        try b.append(a, 0x0B);
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x20, 1 });
+        try tSimdOp(&b, a, 228);
+        try b.append(a, 0x0B);
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0 });
+        try tSimdOp(&b, a, 17);
+        try b.appendSlice(a, &.{ 0x41, 3 });
+        try tSimdOp(&b, a, 17);
+        try tSimdOp(&b, a, 174);
+        try tSimdOp(&b, a, 27);
+        try b.appendSlice(a, &.{ 1, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        var av: [16]u8 = undefined;
+        var bv: [16]u8 = undefined;
+        for (0..16) |i| {
+            av[i] = @intCast(i);
+            bv[i] = @intCast(100 + i);
+        }
+        try b.appendSlice(a, &.{ 0, 0xFD, 12 });
+        try b.appendSlice(a, &av);
+        try b.appendSlice(a, &.{ 0xFD, 12 });
+        try b.appendSlice(a, &bv);
+        try b.appendSlice(a, &.{ 0xFD, 13, 16, 17, 2, 19, 4, 21, 6, 23, 24, 9, 26, 11, 28, 13, 30, 31, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x20, 1 });
+        try tSimdOp(&b, a, 101);
+        try b.append(a, 0x0B);
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0 });
+        try tSimdOp(&b, a, 19);
+        try b.appendSlice(a, &.{ 0x43, 0, 0, 0x10, 0x40 });
+        try tSimdOp(&b, a, 19);
+        try tSimdOp(&b, a, 228);
+        try tSimdOp(&b, a, 31);
+        try b.appendSlice(a, &.{ 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x20, 1 });
+        try tSimdOp(&b, a, 55);
+        try b.append(a, 0x0B);
+        try tCodeFunc(&code, a, b.items);
+    }
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    const zero = WVal.v128v(@splat(0));
+    const r0 = try callFunc(a, inst, 0, &.{ WVal.v128v(tI32Lanes(.{ 1, 2, 3, 4 })), WVal.v128v(tI32Lanes(.{ 10, 20, 30, 40 })) });
+    try std.testing.expectEqualSlices(u8, &tI32Lanes(.{ 11, 22, 33, 44 }), &r0[0].v);
+    const r1 = try callFunc(a, inst, 1, &.{WVal.i32v(7)});
+    try std.testing.expectEqualSlices(u8, &tI32Lanes(.{ 7, 7, 7, 7 }), &r1[0].v);
+    const r2 = try callFunc(a, inst, 2, &.{WVal.v128v(tI32Lanes(.{ 5, 6, 7, 8 }))});
+    try std.testing.expectEqual(@as(i32, 7), r2[0].toI32());
+    const r3 = try callFunc(a, inst, 3, &.{ WVal.v128v(tF32Lanes(.{ 1.5, 2.5, 3.5, 4.5 })), WVal.v128v(tF32Lanes(.{ 0.5, 0.5, 0.5, 0.5 })) });
+    try std.testing.expectEqualSlices(u8, &tF32Lanes(.{ 2.0, 3.0, 4.0, 5.0 }), &r3[0].v);
+    const r4 = try callFunc(a, inst, 4, &.{WVal.i32v(39)});
+    try std.testing.expectEqual(@as(i32, 42), r4[0].toI32());
+    const r5 = try callFunc(a, inst, 5, &.{ zero, zero });
+    try std.testing.expectEqualSlices(u8, &.{ 100, 101, 2, 103, 4, 105, 6, 107, 108, 9, 110, 11, 112, 13, 114, 115 }, &r5[0].v);
+    var na: [16]u8 = @splat(0);
+    const nvals: [8]i16 = .{ 200, -200, 10, -10, 127, 128, -129, 0 };
+    for (nvals, 0..) |v, i| std.mem.writeInt(i16, na[i * 2 ..][0..2], v, .little);
+    var nb: [16]u8 = @splat(0);
+    for (0..8) |i| std.mem.writeInt(i16, nb[i * 2 ..][0..2], 1000, .little);
+    const r6 = try callFunc(a, inst, 6, &.{ WVal.v128v(na), WVal.v128v(nb) });
+    try std.testing.expectEqualSlices(u8, &.{ 127, 128, 10, 246, 127, 127, 128, 0, 127, 127, 127, 127, 127, 127, 127, 127 }, &r6[0].v);
+    const r7 = try callFunc(a, inst, 7, &.{WVal.f32v(1.5)});
+    try std.testing.expectEqual(@as(f32, 3.75), r7[0].toF32());
+    const r8 = try callFunc(a, inst, 8, &.{ WVal.v128v(tI32Lanes(.{ 1, 2, 3, 4 })), WVal.v128v(tI32Lanes(.{ 1, 9, 3, 9 })) });
+    try std.testing.expectEqualSlices(u8, &tI32Lanes(.{ -1, 0, -1, 0 }), &r8[0].v);
+}
+test "wasm simd memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        6,
+        0x60, 0, 1, 0x7B,
+        0x60, 1, 0x7B, 0,
+        0x60, 1, 0x7F, 1, 0x7B,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 2, 0x7F, 0x7B, 1, 0x7B,
+        0x60, 2, 0x7F, 0x7B, 0,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 8, 0, 1, 2, 3, 2, 0, 4, 5 });
+    try tSection(a, &bytes, 5, &.{ 1, 0, 1 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 8);
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x41, 0 });
+        try tSimdOp(&b, a, 0);
+        try b.appendSlice(a, &.{ 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x41, 0, 0x20, 0 });
+        try tSimdOp(&b, a, 11);
+        try b.appendSlice(a, &.{ 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0 });
+        try tSimdOp(&b, a, 7);
+        try b.appendSlice(a, &.{ 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x2D, 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0 });
+        try tSimdOp(&b, a, 92);
+        try b.appendSlice(a, &.{ 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x41, 0xFA, 0xFF, 0x03 });
+        try tSimdOp(&b, a, 0);
+        try b.appendSlice(a, &.{ 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x20, 1 });
+        try tSimdOp(&b, a, 84);
+        try b.appendSlice(a, &.{ 0, 0, 3, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x20, 1 });
+        try tSimdOp(&b, a, 88);
+        try b.appendSlice(a, &.{ 0, 0, 5, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    var vec: [16]u8 = undefined;
+    for (0..16) |i| vec[i] = @intCast(i);
+    _ = try callFunc(a, inst, 1, &.{WVal.v128v(vec)});
+    const loaded = try callFunc(a, inst, 0, &.{});
+    try std.testing.expectEqualSlices(u8, &vec, &loaded[0].v);
+    const splat = try callFunc(a, inst, 2, &.{WVal.i32v(1)});
+    try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(1)), &splat[0].v);
+    const probe1 = try callFunc(a, inst, 3, &.{WVal.i32v(1)});
+    try std.testing.expectEqual(@as(i32, 1), probe1[0].toI32());
+    const lz = try callFunc(a, inst, 4, &.{WVal.i32v(1)});
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &lz[0].v);
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 5, &.{WVal.i32v(0)}));
+    _ = &inst;
+    const ll = try callFunc(a, inst, 6, &.{ WVal.i32v(2), WVal.v128v(@splat(0)) });
+    try std.testing.expectEqual(@as(u8, 2), ll[0].v[3]);
+    _ = try callFunc(a, inst, 7, &.{ WVal.i32v(8), WVal.v128v(@splat(0xAB)) });
+    const probe8 = try callFunc(a, inst, 3, &.{WVal.i32v(8)});
+    try std.testing.expectEqual(@as(i32, 0xAB), probe8[0].toI32());
 }

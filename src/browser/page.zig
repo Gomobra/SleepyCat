@@ -4971,7 +4971,15 @@ fn jsToWVal(page: *Page, e: *js.Engine, v: js.Value, kind: wasm.ValType) wasm.WV
             break :blk wasm.WVal.nullRef();
         },
         .externref => wasm.WVal.zero(.externref),
-        .v128 => wasm.WVal{ .kind = .v128, .i = @intFromFloat(js.toNumber(e, v) catch 0) },
+        .v128 => blk: {
+            const n = js.toNumber(e, v) catch 0;
+            var b: [16]u8 = @splat(0);
+            if (!std.math.isNan(n)) {
+                const m = @mod(@trunc(n), 18446744073709551616.0);
+                std.mem.writeInt(u64, b[0..8], @intFromFloat(m), .little);
+            }
+            break :blk wasm.WVal.v128v(b);
+        },
     };
 }
 fn wvalToJs(page: *Page, e: *js.Engine, v: wasm.WVal) js.Error!js.Value {
