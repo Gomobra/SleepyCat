@@ -10,6 +10,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const exe = b.addExecutable(.{ .name = "sleepycat", .root_module = mod });
+    if (target.result.os.tag == .windows) {
+        exe.root_module.linkSystemLibrary("user32", .{});
+        exe.root_module.linkSystemLibrary("gdi32", .{});
+    }
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     const run_step = b.step("run", "Run sleepycat");

@@ -1190,6 +1190,17 @@ pub const Page = struct {
         if (fetch_images) collectImages(self, alloc, doc, &images);
         return .{ .styles = styles, .images = images };
     }
+    pub const FramebufferData = struct { rgba: []u8, w: u32, h: u32 };
+    pub fn captureFramebuffer(self: *Page, out_alloc: std.mem.Allocator) !FramebufferData {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var inputs = try self.buildRenderInputs(alloc, true);
+        const vw: usize = @max(1, self.viewport_w);
+        const vh: usize = @max(1, self.viewport_h);
+        const res = try render.renderToFramebuffer(alloc, self.doc orelse return error.NoDocument, &inputs.styles, vw, vh, self.cachedFont(), &inputs.images);
+        return .{ .rgba = try out_alloc.dupe(u8, res.rgba), .w = @intCast(res.w), .h = @intCast(res.h) };
+    }
     pub fn captureScreenshotPng(self: *Page, out_alloc: std.mem.Allocator, clip: ?render.Clip) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();

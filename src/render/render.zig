@@ -858,7 +858,8 @@ pub fn layoutDocument(alloc: std.mem.Allocator, doc: *dom.Node, styles: *css.Com
     };
     return layoutRoot(&ctx, alloc, doc, vw);
 }
-pub fn renderDocument(alloc: std.mem.Allocator, doc: *dom.Node, styles: *css.ComputedStyles, vw: usize, vh: usize, font: ?*fontmod.Font, images: *std.AutoHashMap(*dom.Node, imgmod.Image), clip: ?Clip) !RenderResult {
+pub const FramebufferResult = struct { rgba: []u8, w: usize, h: usize, root: *Box };
+pub fn renderToFramebuffer(alloc: std.mem.Allocator, doc: *dom.Node, styles: *css.ComputedStyles, vw: usize, vh: usize, font: ?*fontmod.Font, images: *std.AutoHashMap(*dom.Node, imgmod.Image)) !FramebufferResult {
     var ctx = Ctx{
         .alloc = alloc,
         .styles = styles,
@@ -871,7 +872,6 @@ pub fn renderDocument(alloc: std.mem.Allocator, doc: *dom.Node, styles: *css.Com
     const html = findHtml(doc) orelse doc;
     const root = try layoutRoot(&ctx, alloc, doc, vw);
     var fb = Framebuffer{ .w = vw, .h = vh, .rgba = try alloc.alloc(u8, vw * vh * 4) };
-    // canvas background propagation: html bg else body bg
     var canvas_bg: ?css.Color = null;
     {
         const hs = ctx.styleOf(html);
@@ -886,6 +886,12 @@ pub fn renderDocument(alloc: std.mem.Allocator, doc: *dom.Node, styles: *css.Com
     fillAll(&fb, bgc, 1);
     var painter = Painter{ .ctx = &ctx };
     try painter.paintBox(&fb, root);
+    return .{ .rgba = fb.rgba, .w = vw, .h = vh, .root = root };
+}
+pub fn renderDocument(alloc: std.mem.Allocator, doc: *dom.Node, styles: *css.ComputedStyles, vw: usize, vh: usize, font: ?*fontmod.Font, images: *std.AutoHashMap(*dom.Node, imgmod.Image), clip: ?Clip) !RenderResult {
+    const fbres = try renderToFramebuffer(alloc, doc, styles, vw, vh, font, images);
+    const root = fbres.root;
+    var fb = Framebuffer{ .w = vw, .h = vh, .rgba = fbres.rgba };
     var out_w = vw;
     var out_h = vh;
     var out_rgba = fb.rgba;

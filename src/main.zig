@@ -4,6 +4,7 @@ pub const js = @import("js/engine.zig");
 pub const page = @import("browser/page.zig");
 pub const cdp = @import("server/cdp.zig");
 pub const webdriver = @import("server/webdriver.zig");
+pub const display = @import("display/win32.zig");
 pub const render = @import("render/render.zig");
 pub const css = @import("render/css.zig");
 pub const fontmod = @import("render/font.zig");
@@ -98,6 +99,23 @@ pub fn main(init: std.process.Init) !void {
         var ow = out.writer(io, &obuf);
         try ow.interface.writeAll(png);
         try ow.interface.flush();
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "gui")) {
+        if (args.len < 3) return error.MissingArgument;
+        var gw: u32 = 800;
+        var gh: u32 = 600;
+        var i: usize = 3;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--width") and i + 1 < args.len) {
+                gw = std.fmt.parseInt(u32, args[i + 1], 10) catch gw;
+                i += 1;
+            } else if (std.mem.eql(u8, args[i], "--height") and i + 1 < args.len) {
+                gh = std.fmt.parseInt(u32, args[i + 1], 10) catch gh;
+                i += 1;
+            }
+        }
+        try display.run(gpa, io, args[2], gw, gh);
         return;
     }
     if (std.mem.eql(u8, args[1], "webdriver")) {
