@@ -5,6 +5,9 @@ pub const Error = error{ InvalidWasm, Trap, OutOfMemory };
 pub const ValType = enum { i32, i64, f32, f64, funcref, externref, v128, ref, ref_null };
 
 pub const FuncType = struct { params: []ValType, results: []ValType };
+pub const FieldType = struct { ty: ValType, mutable: bool, packed_sz: usize = 0 };
+pub const TypeDef = union(enum) { func: FuncType, struct_: []FieldType, array: FieldType };
+pub const HeapObj = struct { type_idx: u32, is_array: bool, fields: []WVal };
 
 pub const WVal = struct {
     kind: ValType = .i32,
@@ -14,6 +17,7 @@ pub const WVal = struct {
     func_inst: ?*Instance = null,
     func_idx: u32 = 0,
     is_null_ref: bool = true,
+    heap: ?*HeapObj = null,
 
     pub fn i32v(v: i32) WVal {
         return .{ .kind = .i32, .i = v };
@@ -168,7 +172,7 @@ const CodeFunc = struct { locals: []ValType, body: []Instr };
 
 pub const Module = struct {
     alloc: std.mem.Allocator,
-    types: []FuncType,
+    types: []TypeDef,
     imports: []Import,
     func_type_idxs: []u32,
     tables: []TableType,
@@ -184,6 +188,7 @@ pub const Module = struct {
 
 const MemArg = struct { align_: u32, offset: u64, mem_idx: u32 = 0 };
 const MemLane = struct { memarg: MemArg, lane: u32 };
+const BrCastImm = struct { label: u32, ht1: i32, ht2: i32 };
 const CallIndirect = struct { type_idx: u32, table_idx: u32 };
 const Imm = union(enum) {
     none,
@@ -194,6 +199,7 @@ const Imm = union(enum) {
     f64v: f64,
     memarg: MemArg,
     mem_lane: MemLane,
+    br_cast: BrCastImm,
     bytes16: [16]u8,
     call_indirect: CallIndirect,
     pair: [2]u32,
@@ -267,6 +273,8 @@ fn parseValType(r: *Reader) Error!ValType {
         0x7B => .v128,
         0x70 => .funcref,
         0x6F => .externref,
+        0x71, 0x73, 0x72 => .ref_null,
+        0x6E, 0x6D, 0x6C, 0x6B, 0x6A, 0x69 => .ref,
         0x63 => blk: {
             const ht = try r.sleb();
             break :blk if (ht == -16) .funcref else .ref_null;
@@ -289,13 +297,16 @@ fn parseLimits(r: *Reader) Error!Limits {
     if (has_max) max = @intCast(try r.uleb());
     return .{ .min = min, .max = max, .shared = shared };
 }
-fn parseBlockSig(r: *Reader, types: []const FuncType) Error!BlockSig {
+fn parseBlockSig(r: *Reader, types: []const TypeDef) Error!BlockSig {
     const bt = try r.sleb();
     if (bt >= 0) {
         const idx: usize = @intCast(bt);
         if (idx >= types.len) return error.InvalidWasm;
-        return .{ .params = types[idx].params.len, .results = types[idx].results.len };
+        const td = types[idx];
+        if (td != .func) return error.InvalidWasm;
+        return .{ .params = td.func.params.len, .results = td.func.results.len };
     }
+    if (bt == -29 or bt == -28) _ = try r.sleb();
     if (bt == -64) return .{};
     return .{ .params = 0, .results = 1 };
 }
@@ -310,7 +321,7 @@ fn parseMemArg(r: *Reader) Error!MemArg {
     return .{ .align_ = @intCast(al), .offset = off, .mem_idx = mem_idx };
 }
 const SeqResult = struct { instrs: []Instr, terminator: enum { end, else_ } };
-fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error!SeqResult {
+fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const TypeDef) Error!SeqResult {
     var out: std.ArrayList(Instr) = .empty;
     errdefer out.deinit(alloc);
     while (true) {
@@ -329,10 +340,10 @@ fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error
                 } else if (first.terminator != .end) return error.InvalidWasm;
                 try out.append(alloc, .{ .op = op_byte, .imm = .{ .block = sig }, .body = first.instrs, .else_body = else_body });
             },
-            0x00, 0x01, 0x0F, 0x1A, 0x1B, 0x45, 0xD1 => {
+            0x00, 0x01, 0x0F, 0x1A, 0x1B, 0x45, 0xD1, 0xD3, 0xD4 => {
                 try out.append(alloc, .{ .op = op_byte });
             },
-            0x0C, 0x0D, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD2 => {
+            0x0C, 0x0D, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD2, 0xD5, 0xD6 => {
                 const v: u32 = @intCast(try r.uleb());
                 try out.append(alloc, .{ .op = op_byte, .imm = .{ .u32v = v } });
             },
@@ -422,7 +433,33 @@ fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error
                     try out.append(alloc, .{ .op = op, .imm = .{ .memarg = try parseMemArg(r) } });
                 }
             },
-            0xFB => return error.InvalidWasm,
+            0xFB => {
+                const sub: u32 = @intCast(try r.uleb());
+                if (sub > 30) return error.InvalidWasm;
+                const op: u16 = 0x400 + @as(u16, @intCast(sub));
+                switch (sub) {
+                    0, 1, 6, 7, 11, 12, 13, 14, 16 => try out.append(alloc, .{ .op = op, .imm = .{ .u32v = @intCast(try r.uleb()) } }),
+                    2, 3, 4, 5, 8, 9, 10, 17 => {
+                        const t1: u32 = @intCast(try r.uleb());
+                        const t2: u32 = @intCast(try r.uleb());
+                        try out.append(alloc, .{ .op = op, .imm = .{ .pair = .{ t1, t2 } } });
+                    },
+                    18, 19 => {
+                        _ = try r.uleb();
+                        _ = try r.uleb();
+                        _ = try r.uleb();
+                        try out.append(alloc, .{ .op = op });
+                    },
+                    20, 21, 22, 23 => try out.append(alloc, .{ .op = op, .imm = .{ .heap_type = @intCast(try r.sleb()) } }),
+                    24, 25 => {
+                        const label: u32 = @intCast(try r.uleb());
+                        const h1: i32 = @intCast(try r.sleb());
+                        const h2: i32 = @intCast(try r.sleb());
+                        try out.append(alloc, .{ .op = op, .imm = .{ .br_cast = .{ .label = label, .ht1 = h1, .ht2 = h2 } } });
+                    },
+                    else => try out.append(alloc, .{ .op = op }),
+                }
+            },
             0xFC => {
                 const sub: u16 = @intCast(try r.uleb());
                 const op: u16 = 0x100 + sub;
@@ -476,6 +513,44 @@ fn parseFuncType(alloc: std.mem.Allocator, r: *Reader) Error!FuncType {
     return .{ .params = params, .results = results };
 }
 
+fn parseFieldType(alloc: std.mem.Allocator, r: *Reader) Error!FieldType {
+    _ = alloc;
+    if (r.pos >= r.data.len) return error.InvalidWasm;
+    const b = r.data[r.pos];
+    var ft: FieldType = undefined;
+    if (b == 0x78) {
+        r.pos += 1;
+        ft = .{ .ty = .i32, .mutable = false, .packed_sz = 1 };
+    } else if (b == 0x77) {
+        r.pos += 1;
+        ft = .{ .ty = .i32, .mutable = false, .packed_sz = 2 };
+    } else {
+        ft = .{ .ty = try parseValType(r), .mutable = false };
+    }
+    ft.mutable = (try r.byte()) != 0;
+    return ft;
+}
+fn parseTypeDef(alloc: std.mem.Allocator, r: *Reader) Error!TypeDef {
+    return switch (try r.byte()) {
+        0x60 => blk: {
+            const np: usize = @intCast(try r.uleb());
+            const params = try alloc.alloc(ValType, np);
+            for (params) |*p2| p2.* = try parseValType(r);
+            const nr: usize = @intCast(try r.uleb());
+            const results = try alloc.alloc(ValType, nr);
+            for (results) |*p2| p2.* = try parseValType(r);
+            break :blk .{ .func = .{ .params = params, .results = results } };
+        },
+        0x5F => blk: {
+            const nf: usize = @intCast(try r.uleb());
+            const fields = try alloc.alloc(FieldType, nf);
+            for (fields) |*f2| f2.* = try parseFieldType(alloc, r);
+            break :blk .{ .struct_ = fields };
+        },
+        0x5E => .{ .array = try parseFieldType(alloc, r) },
+        else => return error.InvalidWasm,
+    };
+}
 pub fn parseModule(alloc: std.mem.Allocator, bytesIn: []const u8) Error!*Module {
     var r = Reader{ .data = bytesIn };
     if (r.remaining() < 8) return error.InvalidWasm;
@@ -499,7 +574,7 @@ pub fn parseModule(alloc: std.mem.Allocator, bytesIn: []const u8) Error!*Module 
         .datas = &.{},
         .import_counts = .{},
     };
-    var types: std.ArrayList(FuncType) = .empty;
+    var types: std.ArrayList(TypeDef) = .empty;
     var imports: std.ArrayList(Import) = .empty;
     var func_type_idxs: std.ArrayList(u32) = .empty;
     var tables: std.ArrayList(TableType) = .empty;
@@ -530,7 +605,7 @@ pub fn parseModule(alloc: std.mem.Allocator, bytesIn: []const u8) Error!*Module 
             },
             1 => {
                 const n: usize = @intCast(try r.uleb());
-                for (0..n) |_| try types.append(alloc, try parseFuncType(alloc, &r));
+                for (0..n) |_| try types.append(alloc, try parseTypeDef(alloc, &r));
             },
             2 => {
                 const n: usize = @intCast(try r.uleb());
@@ -831,7 +906,9 @@ fn loadBytes(f: *Frame, memarg: MemArg, addr: u64, size: usize) Error![]u8 {
 }
 fn refTarget(f: *Frame, inst: *Instance, type_idx: u32) Error!struct { target_inst: *Instance, func_idx: u32, nargs: usize } {
     if (type_idx >= inst.module.types.len) return trap(inst, "unknown type");
-    const expected = inst.module.types[type_idx];
+    const td = inst.module.types[type_idx];
+    if (td != .func) return trap(inst, "unknown type");
+    const expected = td.func;
     const rv = try pop(f);
     if (rv.is_null_ref or rv.func_inst == null) return trap(inst, "null function reference");
     const target_inst = rv.func_inst.?;
@@ -885,7 +962,10 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
             if (elem.is_null_ref or elem.func_inst == null) return trap(inst, "uninitialized element");
             const target_inst = elem.func_inst.?;
             if (elem.func_idx >= target_inst.funcs.len) return trap(inst, "undefined element");
-            const expected = inst.module.types[ci.type_idx];
+            if (ci.type_idx >= inst.module.types.len) return trap(inst, "unknown type");
+            const td = inst.module.types[ci.type_idx];
+            if (td != .func) return trap(inst, "unknown type");
+            const expected = td.func;
             const actual = funcTypeOf(target_inst, elem.func_idx) catch return trap(inst, "undefined element");
             if (!funcTypeEql(expected, actual)) return trap(inst, "call_indirect type mismatch");
             const args = try popArgs(f, expected.params.len);
@@ -909,7 +989,10 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
             if (elem.is_null_ref or elem.func_inst == null) return trap(inst, "uninitialized element");
             const target_inst = elem.func_inst.?;
             if (elem.func_idx >= target_inst.funcs.len) return trap(inst, "undefined element");
-            const expected = inst.module.types[ci.type_idx];
+            if (ci.type_idx >= inst.module.types.len) return trap(inst, "unknown type");
+            const td = inst.module.types[ci.type_idx];
+            if (td != .func) return trap(inst, "unknown type");
+            const expected = td.func;
             const actual = funcTypeOf(target_inst, elem.func_idx) catch return trap(inst, "undefined element");
             if (!funcTypeEql(expected, actual)) return trap(inst, "call_indirect type mismatch");
             const targs = try popArgs(f, expected.params.len);
@@ -1043,6 +1126,35 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
             try push(f, WVal.funcrefVal(inst, instr.imm.u32v));
             return .normal;
         },
+        0xD3 => {
+            const b = try pop(f);
+            const a = try pop(f);
+            const eq = refEq(a, b);
+            try push(f, WVal.i32v(if (eq) 1 else 0));
+            return .normal;
+        },
+        0xD4 => {
+            const a = try pop(f);
+            if (a.is_null_ref) return trap(inst, "null reference");
+            try push(f, a);
+            return .normal;
+        },
+        0xD5 => {
+            if (instr.imm.u32v >= f.blocks.items.len) return trap(inst, "invalid branch depth");
+            const a = try pop(f);
+            if (a.is_null_ref) return doBr(f, instr.imm.u32v);
+            try push(f, a);
+            return .normal;
+        },
+        0xD6 => {
+            if (instr.imm.u32v >= f.blocks.items.len) return trap(inst, "invalid branch depth");
+            const a = try pop(f);
+            if (!a.is_null_ref) {
+                try push(f, a);
+                return doBr(f, instr.imm.u32v);
+            }
+            return .normal;
+        },
         0x100...0x107 => {
             try execSaturatingTrunc(f, instr.op - 0x100);
             return .normal;
@@ -1151,6 +1263,10 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
         },
         0x300...0x3FF => {
             try execAtomic(f, instr);
+            return .normal;
+        },
+        0x400...0x4FF => {
+            try execGc(f, instr);
             return .normal;
         },
         else => return trap(inst, "unsupported opcode"),
@@ -1733,6 +1849,232 @@ fn execAtomic(f: *Frame, instr: Instr) Error!void {
             }
         },
         else => return trap(inst, "unsupported atomic opcode"),
+    }
+}
+fn structFieldsOf(inst: *Instance, type_idx: u32) Error![]FieldType {
+    if (type_idx >= inst.module.types.len) return trap(inst, "unknown type");
+    const td = inst.module.types[type_idx];
+    if (td != .struct_) return trap(inst, "type mismatch");
+    return td.struct_;
+}
+fn arrayElemOf(inst: *Instance, type_idx: u32) Error!FieldType {
+    if (type_idx >= inst.module.types.len) return trap(inst, "unknown type");
+    const td = inst.module.types[type_idx];
+    if (td != .array) return trap(inst, "type mismatch");
+    return td.array;
+}
+fn heapObjOf(f: *Frame, v: WVal) Error!*HeapObj {
+    if (v.heap == null) return trap(f.inst, "null reference");
+    return v.heap.?;
+}
+fn zeroFieldVal(ft: FieldType) WVal {
+    if (ft.packed_sz > 0) return WVal.i32v(0);
+    return WVal.zero(ft.ty);
+}
+fn maskFieldVal(ft: FieldType, v: WVal) WVal {
+    if (ft.packed_sz == 0) return v;
+    const m: u64 = if (ft.packed_sz == 1) 0xFF else 0xFFFF;
+    return WVal.i64v(@intCast(v.toU64() & m));
+}
+fn readFieldVal(ft: FieldType, v: WVal, signed: bool) WVal {
+    if (ft.packed_sz == 0) return v;
+    if (ft.packed_sz == 1) {
+        const b: u8 = @intCast(v.toU64() & 0xFF);
+        if (signed) return WVal.i32v(@as(i32, @as(i8, @bitCast(b))));
+        return WVal.i32v(b);
+    }
+    const b16: u16 = @intCast(v.toU64() & 0xFFFF);
+    if (signed) return WVal.i32v(@as(i32, @as(i16, @bitCast(b16))));
+    return WVal.i32v(b16);
+}
+fn isI31Val(v: WVal) bool {
+    return v.kind == .ref and v.heap == null and v.func_inst == null and !v.is_null_ref;
+}
+fn refEq(a: WVal, b: WVal) bool {
+    if (a.is_null_ref or b.is_null_ref) return a.is_null_ref and b.is_null_ref;
+    if (a.heap != null or b.heap != null) return a.heap == b.heap;
+    if (isI31Val(a) or isI31Val(b)) return isI31Val(a) and isI31Val(b) and a.i == b.i;
+    if (a.func_inst != null or b.func_inst != null) return a.func_inst == b.func_inst and a.func_idx == b.func_idx;
+    return a.kind == b.kind and a.i == b.i;
+}
+fn matchHeapType(v: WVal, ht: i32) bool {
+    if (ht >= 0) return v.heap != null and v.heap.?.type_idx == @as(u32, @intCast(ht));
+    return switch (ht) {
+        -16 => v.func_inst != null,
+        -17 => v.kind == .externref and !v.is_null_ref,
+        -18, -19 => v.heap != null or isI31Val(v),
+        -20 => isI31Val(v),
+        -21 => v.heap != null and !v.heap.?.is_array,
+        -22 => v.heap != null and v.heap.?.is_array,
+        else => v.is_null_ref,
+    };
+}
+fn pushHeapRef(f: *Frame, obj: *HeapObj) Error!void {
+    try push(f, .{ .kind = .ref, .heap = obj, .is_null_ref = false });
+}
+fn execGc(f: *Frame, instr: Instr) Error!void {
+    const inst = f.inst;
+    const sub: u32 = instr.op - 0x400;
+    switch (sub) {
+        0 => {
+            const type_idx = instr.imm.u32v;
+            const fields = try structFieldsOf(inst, type_idx);
+            const vals = try popArgs(f, fields.len);
+            for (fields, vals) |ft, *val| val.* = maskFieldVal(ft, val.*);
+            const obj = try inst.alloc.create(HeapObj);
+            obj.* = .{ .type_idx = type_idx, .is_array = false, .fields = vals };
+            try pushHeapRef(f, obj);
+        },
+        1 => {
+            const type_idx = instr.imm.u32v;
+            const fields = try structFieldsOf(inst, type_idx);
+            const vals = try inst.alloc.alloc(WVal, fields.len);
+            for (fields, vals) |ft, *val| val.* = zeroFieldVal(ft);
+            const obj = try inst.alloc.create(HeapObj);
+            obj.* = .{ .type_idx = type_idx, .is_array = false, .fields = vals };
+            try pushHeapRef(f, obj);
+        },
+        2, 3, 4 => {
+            const type_idx = instr.imm.pair[0];
+            const field_idx = instr.imm.pair[1];
+            const rv = try pop(f);
+            const obj = try heapObjOf(f, rv);
+            if (obj.is_array) return trap(inst, "cast failure");
+            const fields = try structFieldsOf(inst, type_idx);
+            if (field_idx >= obj.fields.len) return trap(inst, "invalid field index");
+            try push(f, readFieldVal(fields[field_idx], obj.fields[field_idx], sub == 3));
+        },
+        5 => {
+            const type_idx = instr.imm.pair[0];
+            const field_idx = instr.imm.pair[1];
+            const val = try pop(f);
+            const rv = try pop(f);
+            const obj = try heapObjOf(f, rv);
+            if (obj.is_array) return trap(inst, "cast failure");
+            const fields = try structFieldsOf(inst, type_idx);
+            if (field_idx >= obj.fields.len) return trap(inst, "invalid field index");
+            obj.fields[field_idx] = maskFieldVal(fields[field_idx], val);
+        },
+        6 => {
+            const type_idx = instr.imm.u32v;
+            const eft = try arrayElemOf(inst, type_idx);
+            const len = try popU32(f);
+            const init = try pop(f);
+            const vals = try inst.alloc.alloc(WVal, len);
+            for (vals) |*val| val.* = maskFieldVal(eft, init);
+            const obj = try inst.alloc.create(HeapObj);
+            obj.* = .{ .type_idx = type_idx, .is_array = true, .fields = vals };
+            try pushHeapRef(f, obj);
+        },
+        7 => {
+            const type_idx = instr.imm.u32v;
+            const eft = try arrayElemOf(inst, type_idx);
+            const len = try popU32(f);
+            const vals = try inst.alloc.alloc(WVal, len);
+            for (vals) |*val| val.* = zeroFieldVal(eft);
+            const obj = try inst.alloc.create(HeapObj);
+            obj.* = .{ .type_idx = type_idx, .is_array = true, .fields = vals };
+            try pushHeapRef(f, obj);
+        },
+        8 => {
+            const type_idx = instr.imm.pair[0];
+            const count = instr.imm.pair[1];
+            const eft = try arrayElemOf(inst, type_idx);
+            const vals = try popArgs(f, count);
+            for (vals) |*val| val.* = maskFieldVal(eft, val.*);
+            const obj = try inst.alloc.create(HeapObj);
+            obj.* = .{ .type_idx = type_idx, .is_array = true, .fields = vals };
+            try pushHeapRef(f, obj);
+        },
+        11, 12, 13 => {
+            const type_idx = instr.imm.u32v;
+            const eft = try arrayElemOf(inst, type_idx);
+            const idx = try popU32(f);
+            const rv = try pop(f);
+            const obj = try heapObjOf(f, rv);
+            if (!obj.is_array) return trap(inst, "cast failure");
+            if (idx >= obj.fields.len) return trap(inst, "out of bounds array access");
+            try push(f, readFieldVal(eft, obj.fields[idx], sub == 12));
+        },
+        14 => {
+            const type_idx = instr.imm.u32v;
+            const eft = try arrayElemOf(inst, type_idx);
+            const val = try pop(f);
+            const idx = try popU32(f);
+            const rv = try pop(f);
+            const obj = try heapObjOf(f, rv);
+            if (!obj.is_array) return trap(inst, "cast failure");
+            if (idx >= obj.fields.len) return trap(inst, "out of bounds array access");
+            obj.fields[idx] = maskFieldVal(eft, val);
+        },
+        15 => {
+            const rv = try pop(f);
+            const obj = try heapObjOf(f, rv);
+            if (!obj.is_array) return trap(inst, "cast failure");
+            try push(f, WVal.i32v(@intCast(obj.fields.len)));
+        },
+        16 => {
+            const eft = try arrayElemOf(inst, instr.imm.u32v);
+            const count = try popU32(f);
+            const val = try pop(f);
+            const off = try popU32(f);
+            const rv = try pop(f);
+            const obj = try heapObjOf(f, rv);
+            if (!obj.is_array) return trap(inst, "cast failure");
+            if (@as(u64, off) + count > obj.fields.len) return trap(inst, "out of bounds array access");
+            for (obj.fields[off..][0..count]) |*e| e.* = maskFieldVal(eft, val);
+        },
+        17 => {
+            const count = try popU32(f);
+            const soff = try popU32(f);
+            const srv = try pop(f);
+            const doff = try popU32(f);
+            const drv = try pop(f);
+            const sobj = try heapObjOf(f, srv);
+            const dobj = try heapObjOf(f, drv);
+            if (!sobj.is_array or !dobj.is_array) return trap(inst, "cast failure");
+            if (@as(u64, soff) + count > sobj.fields.len or @as(u64, doff) + count > dobj.fields.len) return trap(inst, "out of bounds array access");
+            const tmp = try inst.alloc.alloc(WVal, count);
+            @memcpy(tmp, sobj.fields[soff..][0..count]);
+            @memcpy(dobj.fields[doff..][0..count], tmp);
+        },
+        20, 21 => {
+            const rv = try pop(f);
+            const res = if (rv.is_null_ref) sub == 21 else matchHeapType(rv, instr.imm.heap_type);
+            try push(f, WVal.i32v(if (res) 1 else 0));
+        },
+        22, 23 => {
+            const rv = try pop(f);
+            if (rv.is_null_ref) {
+                if (sub == 23) {
+                    try push(f, rv);
+                    return;
+                }
+                return trap(inst, "cast failure");
+            }
+            if (!matchHeapType(rv, instr.imm.heap_type)) return trap(inst, "cast failure");
+            try push(f, rv);
+        },
+        26, 27 => {
+            const rv = try pop(f);
+            try push(f, rv);
+        },
+        28 => {
+            const v = try popI32(f);
+            const u: u64 = @as(u32, @bitCast(v));
+            try push(f, .{ .kind = .ref, .i = @as(i64, @intCast(u & 0x7FFFFFFF)), .is_null_ref = false });
+        },
+        29, 30 => {
+            const rv = try pop(f);
+            if (!isI31Val(rv)) return trap(inst, "cast failure");
+            if (sub == 29) {
+                const x: i64 = rv.i & 0x7FFFFFFF;
+                try push(f, WVal.i32v(@intCast((x << 33) >> 33)));
+            } else {
+                try push(f, WVal.i32v(@intCast(rv.i & 0x7FFFFFFF)));
+            }
+        },
+        else => return trap(inst, "unsupported GC opcode"),
     }
 }
 fn laneU(b: *const [16]u8, sz: usize, idx: usize) u64 {
@@ -2546,7 +2888,9 @@ pub fn instantiate(alloc: std.mem.Allocator, module: *Module, imports: ImportVal
     for (imports.funcs, 0..) |hf, i| funcs[i] = hf;
     for (module.func_type_idxs, 0..) |tidx, i| {
         if (tidx >= module.types.len) return error.InvalidWasm;
-        funcs[module.import_counts.funcs + i] = .{ .wasm = .{ .ty = module.types[tidx], .locals = module.codes[i].locals, .body = module.codes[i].body, .instance = inst } };
+        const td = module.types[tidx];
+        if (td != .func) return error.InvalidWasm;
+        funcs[module.import_counts.funcs + i] = .{ .wasm = .{ .ty = td.func, .locals = module.codes[i].locals, .body = module.codes[i].body, .instance = inst } };
     }
     const memories = try alloc.alloc(*Memory, module.import_counts.memories + module.memories.len);
     for (imports.memories, 0..) |mem, i| memories[i] = mem;
@@ -2826,7 +3170,7 @@ test "wasm host import" {
     try tSection(a, &bytes, 10, &.{ 1, 6, 0, 0x20, 0, 0x10, 0, 0x0B });
     const mod = try parseModule(a, bytes.items);
     var counter = Counter{};
-    const ty = mod.types[0];
+    const ty = mod.types[0].func;
     const host_fn = FuncInst{ .host = .{ .ty = ty, .ctx = &counter, .call = Counter.call } };
     var imports2 = ImportValues{};
     const fslice = try a.alloc(FuncInst, 1);
@@ -3160,7 +3504,7 @@ test "wasm tail call indirect and host" {
     try tSection(a, &bytes, 10, code.items);
     const mod = try parseModule(a, bytes.items);
     var counter = Counter{};
-    const host_fn = FuncInst{ .host = .{ .ty = mod.types[0], .ctx = &counter, .call = Counter.call } };
+    const host_fn = FuncInst{ .host = .{ .ty = mod.types[0].func, .ctx = &counter, .call = Counter.call } };
     var imports2 = ImportValues{};
     const fslice = try a.alloc(FuncInst, 1);
     fslice[0] = host_fn;
@@ -3273,4 +3617,52 @@ test "wasm threads atomics" {
     var bad = try tModule(a);
     try tSection(a, &bad, 5, &.{ 1, 2, 1 });
     try std.testing.expectError(error.InvalidWasm, parseModule(a, bad.items));
+}
+test "wasm gc struct and array" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        4,
+        0x5F, 3, 0x7F, 1, 0x78, 1, 0x7E, 0,
+        0x5E, 0x7F, 1,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 0, 1, 0x7F,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 8, 2, 2, 3, 2, 2, 2, 2, 2 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 8);
+    const bodies = [_][]const u8{
+        &.{ 1, 1, 0x63, 0x00, 0x20, 0, 0x41, 0x7F, 0x42, 0xE3, 0x00, 0xFB, 0x00, 0x00, 0x22, 1, 0xFB, 0x03, 0x00, 0x01, 0x20, 1, 0xFB, 0x02, 0x00, 0x00, 0x6A, 0x0B },
+        &.{ 1, 1, 0x63, 0x00, 0x41, 0x0A, 0x41, 0x07, 0x42, 0x05, 0xFB, 0x00, 0x00, 0x22, 1, 0x20, 1, 0x41, 0xE3, 0x00, 0xFB, 0x05, 0x00, 0x01, 0xFB, 0x04, 0x00, 0x01, 0x20, 1, 0xFB, 0x02, 0x00, 0x00, 0x6A, 0x0B },
+        &.{ 1, 1, 0x63, 0x01, 0x41, 0x09, 0x41, 0x03, 0xFB, 0x06, 0x01, 0x21, 0, 0x20, 0, 0x41, 0x01, 0x41, 0x2A, 0xFB, 0x0E, 0x01, 0x20, 0, 0xFB, 0x0F, 0x20, 0, 0x41, 0x01, 0xFB, 0x0B, 0x01, 0x6A, 0x0B },
+        &.{ 0, 0x41, 0x02, 0xFB, 0x07, 0x01, 0x41, 0x00, 0xFB, 0x0B, 0x01, 0x0B },
+        &.{ 0, 0xFB, 0x01, 0x00, 0xFB, 0x14, 0x00, 0x41, 0x05, 0xFB, 0x1C, 0xFB, 0x1D, 0x6A, 0x0B },
+        &.{ 0, 0x41, 0x00, 0xFB, 0x07, 0x01, 0xFB, 0x16, 0x00, 0x0B },
+        &.{ 0, 0xD0, 0x00, 0xFB, 0x02, 0x00, 0x00, 0x0B },
+        &.{ 0, 0x20, 0, 0xFB, 0x1C, 0xFB, 0x1D, 0x0B },
+    };
+    for (bodies) |bd| try tCodeFunc(&code, a, bd);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    const r0 = try callFunc(a, inst, 0, &.{WVal.i32v(43)});
+    try std.testing.expectEqual(@as(i32, 42), r0[0].toI32());
+    const r1 = try callFunc(a, inst, 1, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i32, 109), r1[0].toI32());
+    const r2 = try callFunc(a, inst, 2, &.{});
+    try std.testing.expectEqual(@as(i32, 45), r2[0].toI32());
+    const r3 = try callFunc(a, inst, 3, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i32, 0), r3[0].toI32());
+    const r4 = try callFunc(a, inst, 4, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i32, 6), r4[0].toI32());
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 5, &.{WVal.i32v(0)}));
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 6, &.{WVal.i32v(0)}));
+    const r7 = try callFunc(a, inst, 7, &.{WVal.i32v(-5)});
+    try std.testing.expectEqual(@as(i32, -5), r7[0].toI32());
 }

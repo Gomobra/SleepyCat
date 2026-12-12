@@ -5231,9 +5231,11 @@ fn resolveWasmImports(page: *Page, e: *js.Engine, module: *wasm.Module, imports_
         switch (imp.kind) {
             .func => {
                 if (entry != .obj or entry.obj.func == null) return e.typeError(try std.fmt.allocPrint(e.alloc, "WebAssembly.instantiate(): Import #{s}.#{s} is not a function", .{ imp.module, imp.name }));
+                if (imp.type_idx >= module.types.len or module.types[imp.type_idx] != .func) return e.typeError("WebAssembly.instantiate(): invalid import type");
+                const fty = module.types[imp.type_idx].func;
                 const ctx = try page.alloc.create(HostImportCtx);
-                ctx.* = .{ .page = page, .func = entry, .ty = module.types[imp.type_idx] };
-                try funcs.append(page.alloc, .{ .host = .{ .ty = module.types[imp.type_idx], .ctx = ctx, .call = hostCallGlue } });
+                ctx.* = .{ .page = page, .func = entry, .ty = fty };
+                try funcs.append(page.alloc, .{ .host = .{ .ty = fty, .ctx = ctx, .call = hostCallGlue } });
             },
             .memory => {
                 var mem: ?*wasm.Memory = null;
