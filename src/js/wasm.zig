@@ -319,7 +319,7 @@ fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error
             0x00, 0x01, 0x0F, 0x1A, 0x1B, 0x45, 0xD1 => {
                 try out.append(alloc, .{ .op = op_byte });
             },
-            0x0C, 0x0D, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD2 => {
+            0x0C, 0x0D, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD2 => {
                 const v: u32 = @intCast(try r.uleb());
                 try out.append(alloc, .{ .op = op_byte, .imm = .{ .u32v = v } });
             },
@@ -329,7 +329,7 @@ fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error
                 for (0..n + 1) |i| labels[i] = @intCast(try r.uleb());
                 try out.append(alloc, .{ .op = op_byte, .imm = .{ .br_table = labels } });
             },
-            0x11 => {
+            0x11, 0x13 => {
                 const t: u32 = @intCast(try r.uleb());
                 const tb: u32 = @intCast(try r.uleb());
                 try out.append(alloc, .{ .op = op_byte, .imm = .{ .call_indirect = .{ .type_idx = t, .table_idx = tb } } });
@@ -692,7 +692,8 @@ fn trap(inst: *Instance, msg: []const u8) Error {
     inst.trap_msg = msg;
     return error.Trap;
 }
-const Flow = union(enum) { normal, br: u32, return_ };
+const TailCall = struct { inst: *Instance, func_idx: u32, args: []WVal };
+const Flow = union(enum) { normal, br: u32, return_, tail_call: TailCall };
 const BlockCtx = struct { entry_len: usize, params: usize, results: usize, is_loop: bool };
 const Frame = struct {
     inst: *Instance,
@@ -769,6 +770,7 @@ fn execBlock(f: *Frame, instr: Instr, is_loop: bool, else_body: []const Instr) E
                 return .{ .br = d - 1 };
             },
             .return_ => return .return_,
+            .tail_call => |tc| return .{ .tail_call = tc },
         }
     }
     _ = else_body;
@@ -790,6 +792,7 @@ fn execIf(f: *Frame, instr: Instr) Error!Flow {
             return .{ .br = d - 1 };
         },
         .return_ => return .return_,
+        .tail_call => |tc| return .{ .tail_call = tc },
     }
 }
 fn memAt(f: *Frame, idx: u32) Error!*Memory {
@@ -854,6 +857,28 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
             const results = try callFunc(inst.alloc, target_inst, elem.func_idx, args);
             for (results) |r| try push(f, r);
             return .normal;
+        },
+        0x12 => {
+            const idx = instr.imm.u32v;
+            const ty = funcTypeOf(inst, idx) catch return trap(inst, "unknown function");
+            const targs = try popArgs(f, ty.params.len);
+            return .{ .tail_call = .{ .inst = inst, .func_idx = idx, .args = targs } };
+        },
+        0x13 => {
+            const ci = instr.imm.call_indirect;
+            const tidx = try popU32(f);
+            if (ci.table_idx >= inst.tables.len) return trap(inst, "unknown table");
+            const table = inst.tables[ci.table_idx];
+            if (tidx >= table.elems.items.len) return trap(inst, "undefined element");
+            const elem = table.elems.items[tidx];
+            if (elem.is_null_ref or elem.func_inst == null) return trap(inst, "uninitialized element");
+            const target_inst = elem.func_inst.?;
+            if (elem.func_idx >= target_inst.funcs.len) return trap(inst, "undefined element");
+            const expected = inst.module.types[ci.type_idx];
+            const actual = funcTypeOf(target_inst, elem.func_idx) catch return trap(inst, "undefined element");
+            if (!funcTypeEql(expected, actual)) return trap(inst, "call_indirect type mismatch");
+            const targs = try popArgs(f, expected.params.len);
+            return .{ .tail_call = .{ .inst = target_inst, .func_idx = elem.func_idx, .args = targs } };
         },
         0x1A => {
             _ = try pop(f);
@@ -2431,36 +2456,66 @@ pub fn instantiate(alloc: std.mem.Allocator, module: *Module, imports: ImportVal
     return inst;
 }
 pub fn callFunc(alloc: std.mem.Allocator, inst: *Instance, func_idx: u32, args: []const WVal) Error![]WVal {
-    if (func_idx >= inst.funcs.len) return trap(inst, "unknown function");
-    const fi = inst.funcs[func_idx];
-    switch (fi) {
-        .host => |h| {
-            var out = try alloc.alloc(WVal, h.ty.results.len);
-            for (h.ty.results, 0..) |rt, i| out[i] = WVal.zero(rt);
-            const n = h.call(h.ctx, args, out) catch return trap(inst, "host function trapped");
-            if (n != h.ty.results.len) return trap(inst, "host function trapped");
-            return out;
-        },
-        .wasm => |w| {
-            inst.call_depth += 1;
-            defer inst.call_depth -= 1;
-            if (inst.call_depth > 10000) return trap(inst, "call stack exhausted");
-            const locals = try alloc.alloc(WVal, w.ty.params.len + w.locals.len);
-            defer alloc.free(locals);
-            for (args, 0..) |a, i| {
-                if (i < locals.len) locals[i] = a;
-            }
-            for (w.locals, 0..) |lt, i| locals[w.ty.params.len + i] = WVal.zero(lt);
-            var frame = Frame{ .inst = inst, .locals = locals, .stack = .empty, .blocks = .empty, .result_arity = w.ty.results.len };
-            defer frame.stack.deinit(alloc);
-            defer frame.blocks.deinit(alloc);
-            _ = try execSeq(&frame, w.body);
-            const arity = w.ty.results.len;
-            if (frame.stack.items.len < arity) return trap(inst, "stack underflow");
-            const results = try alloc.alloc(WVal, arity);
-            @memcpy(results, frame.stack.items[frame.stack.items.len - arity ..]);
-            return results;
-        },
+    var cur_inst = inst;
+    var cur_idx = func_idx;
+    var cur_args: []const WVal = args;
+    while (true) {
+        if (cur_idx >= cur_inst.funcs.len) return trap(cur_inst, "unknown function");
+        switch (cur_inst.funcs[cur_idx]) {
+            .host => |h| {
+                var out = try alloc.alloc(WVal, h.ty.results.len);
+                for (h.ty.results, 0..) |rt, i| out[i] = WVal.zero(rt);
+                const n = h.call(h.ctx, cur_args, out) catch return trap(cur_inst, "host function trapped");
+                if (n != h.ty.results.len) return trap(cur_inst, "host function trapped");
+                return out;
+            },
+            .wasm => |w| {
+                cur_inst.call_depth += 1;
+                if (cur_inst.call_depth > 10000) {
+                    cur_inst.call_depth -= 1;
+                    return trap(cur_inst, "call stack exhausted");
+                }
+                const locals = try alloc.alloc(WVal, w.ty.params.len + w.locals.len);
+                for (cur_args, 0..) |a2, i| {
+                    if (i < locals.len) locals[i] = a2;
+                }
+                for (w.locals, 0..) |lt, i| locals[w.ty.params.len + i] = WVal.zero(lt);
+                var frame = Frame{ .inst = cur_inst, .locals = locals, .stack = .empty, .blocks = .empty, .result_arity = w.ty.results.len };
+                const flow = execSeq(&frame, w.body) catch |e| {
+                    frame.stack.deinit(alloc);
+                    frame.blocks.deinit(alloc);
+                    alloc.free(locals);
+                    cur_inst.call_depth -= 1;
+                    return e;
+                };
+                if (flow == .tail_call) {
+                    const tc = flow.tail_call;
+                    frame.stack.deinit(alloc);
+                    frame.blocks.deinit(alloc);
+                    alloc.free(locals);
+                    cur_inst.call_depth -= 1;
+                    cur_inst = tc.inst;
+                    cur_idx = tc.func_idx;
+                    cur_args = tc.args;
+                    continue;
+                }
+                const arity = w.ty.results.len;
+                if (frame.stack.items.len < arity) {
+                    frame.stack.deinit(alloc);
+                    frame.blocks.deinit(alloc);
+                    alloc.free(locals);
+                    cur_inst.call_depth -= 1;
+                    return trap(cur_inst, "stack underflow");
+                }
+                const results = try alloc.alloc(WVal, arity);
+                @memcpy(results, frame.stack.items[frame.stack.items.len - arity ..]);
+                frame.stack.deinit(alloc);
+                frame.blocks.deinit(alloc);
+                alloc.free(locals);
+                cur_inst.call_depth -= 1;
+                return results;
+            },
+        }
     }
 }
 pub fn funcType(inst: *Instance, idx: u32) ?FuncType {
@@ -2855,4 +2910,96 @@ test "wasm simd memory" {
     _ = try callFunc(a, inst, 7, &.{ WVal.i32v(8), WVal.v128v(@splat(0xAB)) });
     const probe8 = try callFunc(a, inst, 3, &.{WVal.i32v(8)});
     try std.testing.expectEqual(@as(i32, 0xAB), probe8[0].toI32());
+}
+test "wasm tail call recursion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{ 1, 0x60, 2, 0x7F, 0x7F, 1, 0x7F });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 1, 0 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 1);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(a);
+    try b.appendSlice(a, &.{
+        0,
+        0x20, 0,
+        0x45,
+        0x04, 0x7F,
+        0x20, 1,
+        0x05,
+        0x20, 0, 0x41, 1, 0x6B,
+        0x20, 1, 0x41, 1, 0x6A,
+        0x12, 0,
+        0x0B,
+        0x0B,
+    });
+    try tCodeFunc(&code, a, b.items);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    const deep = try callFunc(a, inst, 0, &.{ WVal.i32v(200000), WVal.i32v(0) });
+    try std.testing.expectEqual(@as(i32, 200000), deep[0].toI32());
+    const base = try callFunc(a, inst, 0, &.{ WVal.i32v(0), WVal.i32v(7) });
+    try std.testing.expectEqual(@as(i32, 7), base[0].toI32());
+}
+test "wasm tail call indirect and host" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{ 1, 0x60, 1, 0x7F, 1, 0x7F });
+    try tSection(a, &bytes, 1, p.items);
+    var imp: std.ArrayList(u8) = .empty;
+    defer imp.deinit(a);
+    try imp.appendSlice(a, &.{ 1, 3, 'e', 'n', 'v', 1, 'h', 0, 0 });
+    try tSection(a, &bytes, 2, imp.items);
+    try tSection(a, &bytes, 3, &.{ 3, 0, 0, 0 });
+    try tSection(a, &bytes, 4, &.{ 1, 0x70, 0, 1 });
+    var el: std.ArrayList(u8) = .empty;
+    defer el.deinit(a);
+    try el.appendSlice(a, &.{ 1, 0, 0x41, 0, 0x0B, 1, 2 });
+    try tSection(a, &bytes, 9, el.items);
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 3);
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x12, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x41, 1, 0x6A, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    {
+        var b: std.ArrayList(u8) = .empty;
+        defer b.deinit(a);
+        try b.appendSlice(a, &.{ 0, 0x20, 0, 0x41, 0, 0x13, 0, 0, 0x0B });
+        try tCodeFunc(&code, a, b.items);
+    }
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    var counter = Counter{};
+    const host_fn = FuncInst{ .host = .{ .ty = mod.types[0], .ctx = &counter, .call = Counter.call } };
+    var imports2 = ImportValues{};
+    const fslice = try a.alloc(FuncInst, 1);
+    fslice[0] = host_fn;
+    imports2.funcs = fslice;
+    const inst = try instantiate(a, mod, imports2);
+    const via_host = try callFunc(a, inst, 1, &.{WVal.i32v(41)});
+    try std.testing.expectEqual(@as(i32, 42), via_host[0].toI32());
+    try std.testing.expectEqual(@as(i32, 1), counter.calls);
+    const via_indirect = try callFunc(a, inst, 3, &.{WVal.i32v(41)});
+    try std.testing.expectEqual(@as(i32, 42), via_indirect[0].toI32());
 }
