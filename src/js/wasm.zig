@@ -69,11 +69,12 @@ pub const WVal = struct {
     }
 };
 
-pub const Limits = struct { min: u32, max: ?u32 };
+pub const Limits = struct { min: u32, max: ?u32, shared: bool = false };
 
 pub const Memory = struct {
     data: []u8,
     max_pages: ?u32,
+    shared: bool = false,
     pub fn pages(self: *Memory) u32 {
         return @intCast(self.data.len / 65536);
     }
@@ -279,10 +280,14 @@ fn parseValType(r: *Reader) Error!ValType {
 }
 fn parseLimits(r: *Reader) Error!Limits {
     const flags = try r.uleb();
+    if (flags & 0x4 != 0) return error.InvalidWasm;
+    const has_max = flags & 0x1 != 0;
+    const shared = flags & 0x2 != 0;
+    if (shared and !has_max) return error.InvalidWasm;
     const min: u32 = @intCast(try r.uleb());
     var max: ?u32 = null;
-    if (flags == 1 or flags == 3) max = @intCast(try r.uleb());
-    return .{ .min = min, .max = max };
+    if (has_max) max = @intCast(try r.uleb());
+    return .{ .min = min, .max = max, .shared = shared };
 }
 fn parseBlockSig(r: *Reader, types: []const FuncType) Error!BlockSig {
     const bt = try r.sleb();
@@ -404,6 +409,17 @@ fn parseSeq(alloc: std.mem.Allocator, r: *Reader, types: []const FuncType) Error
                         try out.append(alloc, .{ .op = op, .imm = .{ .mem_lane = .{ .memarg = ma, .lane = lane } } });
                     },
                     else => try out.append(alloc, .{ .op = op }),
+                }
+            },
+            0xFE => {
+                const sub: u32 = @intCast(try r.uleb());
+                if (sub > 0xFF) return error.InvalidWasm;
+                const op: u16 = 0x300 + @as(u16, @intCast(sub));
+                if (sub == 3) {
+                    _ = try r.byte();
+                    try out.append(alloc, .{ .op = op });
+                } else {
+                    try out.append(alloc, .{ .op = op, .imm = .{ .memarg = try parseMemArg(r) } });
                 }
             },
             0xFB => return error.InvalidWasm,
@@ -1133,6 +1149,10 @@ fn execInstr(f: *Frame, instr: Instr) Error!Flow {
             try execSimd(f, instr);
             return .normal;
         },
+        0x300...0x3FF => {
+            try execAtomic(f, instr);
+            return .normal;
+        },
         else => return trap(inst, "unsupported opcode"),
     }
 }
@@ -1595,6 +1615,124 @@ fn execNumeric(f: *Frame, op: u16) Error!void {
             try push(f, WVal.i64v(@as(i64, @as(i32, @bitCast(low)))));
         },
         else => return trap(inst, "unsupported opcode"),
+    }
+}
+fn memReadU(bs: []const u8) u64 {
+    var buf: [8]u8 = @splat(0);
+    @memcpy(buf[0..bs.len], bs);
+    return std.mem.readInt(u64, &buf, .little);
+}
+fn memWriteU(bs: []u8, v: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, v, .little);
+    @memcpy(bs, buf[0..bs.len]);
+}
+fn atomicBytes(f: *Frame, ma: MemArg, addr: u64, size: usize) Error![]u8 {
+    if ((addr + ma.offset) % size != 0) return trap(f.inst, "unaligned atomic operation");
+    return loadBytes(f, ma, addr, size);
+}
+fn execAtomic(f: *Frame, instr: Instr) Error!void {
+    const inst = f.inst;
+    const sub: u32 = instr.op - 0x300;
+    switch (sub) {
+        3 => return,
+        0 => {
+            _ = try popI32(f);
+            const addr = try popAddr(f);
+            _ = try atomicBytes(f, instr.imm.memarg, addr, 4);
+            try push(f, WVal.i32v(0));
+        },
+        1, 2 => {
+            _ = try popI64(f);
+            const expected = try pop(f);
+            const addr = try popAddr(f);
+            const sz: usize = if (sub == 1) 4 else 8;
+            const bs = try atomicBytes(f, instr.imm.memarg, addr, sz);
+            const cur = memReadU(bs);
+            const exp: u64 = if (sub == 1) expected.toU32() else expected.toU64();
+            try push(f, WVal.i32v(if (cur == exp) 1 else 2));
+        },
+        0x10...0x16 => {
+            const sz: usize = switch (sub) {
+                0x10 => 4,
+                0x11 => 8,
+                0x12 => 1,
+                0x13 => 2,
+                0x14 => 1,
+                0x15 => 2,
+                else => 4,
+            };
+            const addr = try popAddr(f);
+            const bs = try atomicBytes(f, instr.imm.memarg, addr, sz);
+            const v = memReadU(bs);
+            if (sub == 0x10 or sub == 0x12 or sub == 0x13) {
+                try push(f, WVal.i32v(@bitCast(@as(u32, @intCast(v)))));
+            } else {
+                try push(f, WVal.i64v(@bitCast(v)));
+            }
+        },
+        0x17...0x1D => {
+            const sz: usize = switch (sub) {
+                0x17 => 4,
+                0x18 => 8,
+                0x19 => 1,
+                0x1A => 2,
+                0x1B => 1,
+                0x1C => 2,
+                else => 4,
+            };
+            const val = try pop(f);
+            const addr = try popAddr(f);
+            const bs = try atomicBytes(f, instr.imm.memarg, addr, sz);
+            memWriteU(bs, val.toU64());
+        },
+        0x1E...0x4E => {
+            const szs = [_]usize{ 4, 8, 1, 2, 1, 2, 4 };
+            var group: u32 = 0;
+            var idx: usize = 0;
+            if (sub >= 0x48) {
+                idx = @intCast(sub - 0x48);
+            } else {
+                group = (sub - 0x1E) / 7;
+                idx = @intCast((sub - 0x1E) % 7);
+            }
+            const sz = szs[idx];
+            const mask: u64 = if (sz == 8) std.math.maxInt(u64) else (@as(u64, 1) << @as(u6, @intCast(sz * 8))) - 1;
+            const is64 = idx == 1 or idx >= 4;
+            if (sub >= 0x48) {
+                const repl = try popU64(f) & mask;
+                const exp = try popU64(f) & mask;
+                const addr = try popAddr(f);
+                const bs = try atomicBytes(f, instr.imm.memarg, addr, sz);
+                const old = memReadU(bs);
+                if (old == exp) memWriteU(bs, repl);
+                if (is64) {
+                    try push(f, WVal.i64v(@bitCast(old)));
+                } else {
+                    try push(f, WVal.i32v(@bitCast(@as(u32, @intCast(old)))));
+                }
+            } else {
+                const operand = try popU64(f) & mask;
+                const addr = try popAddr(f);
+                const bs = try atomicBytes(f, instr.imm.memarg, addr, sz);
+                const old = memReadU(bs);
+                const nv: u64 = switch (group) {
+                    0 => (old + operand) & mask,
+                    1 => (old -% operand) & mask,
+                    2 => old & operand,
+                    3 => old | operand,
+                    4 => old ^ operand,
+                    else => operand,
+                };
+                memWriteU(bs, nv);
+                if (is64) {
+                    try push(f, WVal.i64v(@bitCast(old)));
+                } else {
+                    try push(f, WVal.i32v(@bitCast(@as(u32, @intCast(old)))));
+                }
+            }
+        },
+        else => return trap(inst, "unsupported atomic opcode"),
     }
 }
 fn laneU(b: *const [16]u8, sz: usize, idx: usize) u64 {
@@ -2414,7 +2552,7 @@ pub fn instantiate(alloc: std.mem.Allocator, module: *Module, imports: ImportVal
     for (imports.memories, 0..) |mem, i| memories[i] = mem;
     for (module.memories, 0..) |lim, i| {
         const mem = try alloc.create(Memory);
-        mem.* = .{ .data = try alloc.alloc(u8, @as(usize, lim.min) * 65536), .max_pages = lim.max };
+        mem.* = .{ .data = try alloc.alloc(u8, @as(usize, lim.min) * 65536), .max_pages = lim.max, .shared = lim.shared };
         @memset(mem.data, 0);
         memories[module.import_counts.memories + i] = mem;
     }
@@ -3073,4 +3211,66 @@ test "wasm call_ref and return_call_ref" {
     try std.testing.expectError(error.Trap, callFunc(a, inst, 4, &.{WVal.i32v(0)}));
     const empty = try callFunc(a, inst, 5, &.{WVal.funcrefVal(inst, 0)});
     try std.testing.expectEqual(@as(usize, 0), empty.len);
+}
+test "wasm threads atomics" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        5,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 2, 0x7F, 0x7F, 0,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 3, 0x7F, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 1, 0x7E,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 9, 0, 1, 2, 3, 0, 0, 4, 0, 0 });
+    try tSection(a, &bytes, 5, &.{ 1, 3, 1, 1 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 9);
+    const bodies = [_][]const u8{
+        &.{ 0, 0x20, 0, 0xFE, 0x10, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFE, 0x17, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFE, 0x1E, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0x20, 2, 0xFE, 0x48, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0x41, 0, 0x42, 0, 0xFE, 0x01, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0x41, 1, 0xFE, 0x00, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0xFE, 0x14, 0, 0, 0x0B },
+        &.{ 0, 0x20, 0, 0xFE, 0x03, 0, 0x41, 1, 0x6A, 0x0B },
+        &.{ 0, 0x41, 2, 0xFE, 0x10, 0, 0, 0x0B },
+    };
+    for (bodies) |bd| try tCodeFunc(&code, a, bd);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    try std.testing.expect(inst.memories[0].shared);
+    _ = try callFunc(a, inst, 1, &.{ WVal.i32v(0), WVal.i32v(40) });
+    const loaded = try callFunc(a, inst, 0, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i32, 40), loaded[0].toI32());
+    const old_add = try callFunc(a, inst, 2, &.{ WVal.i32v(0), WVal.i32v(2) });
+    try std.testing.expectEqual(@as(i32, 40), old_add[0].toI32());
+    const cx_ok = try callFunc(a, inst, 3, &.{ WVal.i32v(0), WVal.i32v(42), WVal.i32v(100) });
+    try std.testing.expectEqual(@as(i32, 42), cx_ok[0].toI32());
+    const cx_bad = try callFunc(a, inst, 3, &.{ WVal.i32v(0), WVal.i32v(42), WVal.i32v(7) });
+    try std.testing.expectEqual(@as(i32, 100), cx_bad[0].toI32());
+    const byte0 = try callFunc(a, inst, 6, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i64, 100), byte0[0].toI64());
+    const wait_mismatch = try callFunc(a, inst, 4, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i32, 2), wait_mismatch[0].toI32());
+    _ = try callFunc(a, inst, 1, &.{ WVal.i32v(4), WVal.i32v(0) });
+    const wait_timeout = try callFunc(a, inst, 4, &.{WVal.i32v(4)});
+    try std.testing.expectEqual(@as(i32, 1), wait_timeout[0].toI32());
+    const notified = try callFunc(a, inst, 5, &.{WVal.i32v(4)});
+    try std.testing.expectEqual(@as(i32, 0), notified[0].toI32());
+    const fenced = try callFunc(a, inst, 7, &.{WVal.i32v(41)});
+    try std.testing.expectEqual(@as(i32, 42), fenced[0].toI32());
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 8, &.{WVal.i32v(0)}));
+    var bad = try tModule(a);
+    try tSection(a, &bad, 5, &.{ 1, 2, 1 });
+    try std.testing.expectError(error.InvalidWasm, parseModule(a, bad.items));
 }

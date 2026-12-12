@@ -5337,6 +5337,7 @@ fn wasmMemoryCtor(e: *js.Engine, func: *js.Object, _: js.Value, args: []const js
     const desc = argOr(args, 0);
     var initial: u32 = 0;
     var maximum: ?u32 = null;
+    var shared = false;
     if (desc == .obj) {
         if (js.getProperty(e, desc, "initial")) |iv| {
             if (iv == .num) initial = @intFromFloat(iv.num);
@@ -5344,9 +5345,13 @@ fn wasmMemoryCtor(e: *js.Engine, func: *js.Object, _: js.Value, args: []const js
         if (js.getProperty(e, desc, "maximum")) |mv| {
             if (mv == .num) maximum = @intFromFloat(mv.num);
         } else |_| {}
+        if (js.getProperty(e, desc, "shared")) |sv| {
+            if (sv == .bool) shared = sv.bool;
+        } else |_| {}
     }
+    if (shared and maximum == null) return e.typeError("WebAssembly.Memory(): shared memory requires a maximum");
     const mem = try page.alloc.create(wasm.Memory);
-    mem.* = .{ .data = try page.alloc.alloc(u8, @as(usize, initial) * 65536), .max_pages = maximum };
+    mem.* = .{ .data = try page.alloc.alloc(u8, @as(usize, initial) * 65536), .max_pages = maximum, .shared = shared };
     @memset(mem.data, 0);
     return makeWasmMemoryObject(page, e, mem);
 }
