@@ -1,0 +1,14 @@
+.{
+    .name = .sleepycat,
+    .version = "0.1.0",
+    .fingerprint = 0xa72e36825940c7a8,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}

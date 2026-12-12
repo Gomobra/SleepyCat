@@ -1,0 +1,10 @@
+<!doctype html><title>smoke</title>
+<div id=app>hello</div>
+<button id=btn>go</button><div id=out></div>
+<input id=name>
+<script>
+document.getElementById('btn').addEventListener('click',()=>{document.getElementById('out').textContent='clicked'});
+fetch('/api').then(r=>r.json()).then(j=>{document.getElementById('app').dataset.api=String(j.n)}).catch(e=>{document.getElementById('app').dataset.api='fetch-err '+e});
+localStorage.setItem('marker','yes');
+document.title='smoke-ready';
+</script>

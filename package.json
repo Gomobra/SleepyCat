@@ -1,0 +1,15 @@
+{
+  "name": "sleepycat",
+  "version": "1.0.0",
+  "description": "Browser headless dari nol: core Zig (parser HTML WHATWG, JS engine sendiri, regex engine sendiri) + SDK Python via CDP subset atas WebSocket. Target: Termux/Android aarch64, Linux, Windows.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}
