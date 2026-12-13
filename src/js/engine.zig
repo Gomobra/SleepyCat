@@ -63,7 +63,20 @@ pub const Func = struct {
     bound_this: Value = .undefined,
     bound_args: []Value = &.{},
     owner_ctor: ?*Object = null,
+    jit_fn: ?JsJitFn = null,
+    jit_tried: bool = false,
+    jit_calls: u32 = 0,
+    jit_nlocals: u32 = 0,
+    jit_stacksz: u32 = 0,
 };
+pub const JsJitCtx = struct { locals: [*]i64, stack: [*]i64, fmod_fn: *const fn (f64, f64) callconv(.c) f64 };
+pub const JsJitFn = *const fn (*JsJitCtx) callconv(.c) f64;
+fn jsJitSupported() bool {
+    return builtin.cpu.arch == .x86_64 and (builtin.os.tag == .windows or builtin.os.tag == .linux) and std.c.getenv("SLEEPYCAT_NO_JS_JIT") == null;
+}
+fn jsFmod(a: f64, b: f64) callconv(.c) f64 {
+    return a - @trunc(a / b) * b;
+}
 pub const ClassField = struct { name: []const u8, init: ?*Expr, is_static: bool = false, key_expr: ?*Expr = null };
 pub const ClassInfo = struct {
     parent: ?*Object = null,
@@ -134,6 +147,7 @@ pub const Engine = struct {
     gen_replay: ?*GenReplay = null,
     call_stack_names: std.ArrayList([]const u8) = .empty,
     track_stack: bool = false,
+    jit_enabled: bool = true,
     depth: usize = 0,
     start_ns: i64 = 0,
     rng_state: u64 = 0x9E3779B97F4A7C15,
@@ -2156,6 +2170,922 @@ fn hoistPattern(pat: *Expr, env: *Env, e: *Engine) Error!void {
         else => {},
     }
 }
+extern "kernel32" fn VirtualAlloc(ptr: ?[*]u8, size: usize, alloc_type: u32, protect: u32) callconv(.winapi) ?[*]u8;
+const JsJitLabel = struct { patches: std.ArrayList(usize), pos: ?usize = null };
+const JsLoop = struct { break_label: usize, continue_label: usize };
+const JsGen = struct {
+    alloc: std.mem.Allocator,
+    code: std.ArrayList(u8) = .empty,
+    labels: std.ArrayList(JsJitLabel) = .empty,
+    loops: std.ArrayList(JsLoop) = .empty,
+    names: []const []const u8 = &.{},
+    cur_h: usize = 0,
+    max_h: usize = 0,
+    failed: bool = false,
+    epilogue: usize = 0,
+
+    fn e8(self: *JsGen, b: u8) Error!void {
+        try self.code.append(self.alloc, b);
+    }
+    fn e32(self: *JsGen, v: i32) Error!void {
+        var t: [4]u8 = undefined;
+        std.mem.writeInt(i32, &t, v, .little);
+        try self.code.appendSlice(self.alloc, &t);
+    }
+    fn e64(self: *JsGen, v: u64) Error!void {
+        var t: [8]u8 = undefined;
+        std.mem.writeInt(u64, &t, v, .little);
+        try self.code.appendSlice(self.alloc, &t);
+    }
+    fn newLabel(self: *JsGen) Error!usize {
+        try self.labels.append(self.alloc, .{ .patches = .empty });
+        return self.labels.items.len - 1;
+    }
+    fn bind(self: *JsGen, id: usize) Error!void {
+        const pos: i64 = @intCast(self.code.items.len);
+        self.labels.items[id].pos = self.code.items.len;
+        for (self.labels.items[id].patches.items) |pp| {
+            const disp: i32 = @intCast(pos - (@as(i64, @intCast(pp)) + 4));
+            std.mem.writeInt(i32, self.code.items[pp..][0..4], disp, .little);
+        }
+    }
+    fn patchOrQueue(self: *JsGen, id: usize, pp: usize) Error!void {
+        if (self.labels.items[id].pos) |target| {
+            const disp: i32 = @intCast(@as(i64, @intCast(target)) - (@as(i64, @intCast(pp)) + 4));
+            std.mem.writeInt(i32, self.code.items[pp..][0..4], disp, .little);
+        } else {
+            try self.labels.items[id].patches.append(self.alloc, pp);
+        }
+    }
+    fn jmpLabel(self: *JsGen, id: usize) Error!void {
+        try self.e8(0xE9);
+        const pp = self.code.items.len;
+        try self.e32(0);
+        try self.patchOrQueue(id, pp);
+    }
+    fn jccLabel(self: *JsGen, cc: u8, id: usize) Error!void {
+        try self.e8(0x0F);
+        try self.e8(cc);
+        const pp = self.code.items.len;
+        try self.e32(0);
+        try self.patchOrQueue(id, pp);
+    }
+    fn loadSlot(self: *JsGen, reg: u8, disp: i32) Error!void {
+        try self.e8(0x4A);
+        try self.e8(0x8B);
+        try self.e8(0x80 | (reg << 3) | 0x04);
+        try self.e8(0xEB);
+        try self.e32(disp);
+    }
+    fn storeSlot(self: *JsGen, reg: u8, disp: i32) Error!void {
+        try self.e8(0x4A);
+        try self.e8(0x89);
+        try self.e8(0x80 | (reg << 3) | 0x04);
+        try self.e8(0xEB);
+        try self.e32(disp);
+    }
+    fn popTo(self: *JsGen, reg: u8) Error!void {
+        try self.e8(0x49);
+        try self.e8(0xFF);
+        try self.e8(0xCD);
+        try self.loadSlot(reg, 0);
+        self.cur_h -= 1;
+    }
+    fn pushFrom(self: *JsGen, reg: u8) Error!void {
+        try self.storeSlot(reg, 0);
+        try self.e8(0x49);
+        try self.e8(0xFF);
+        try self.e8(0xC5);
+        self.cur_h += 1;
+        if (self.cur_h > self.max_h) self.max_h = self.cur_h;
+    }
+    fn dropTop(self: *JsGen) Error!void {
+        try self.e8(0x49);
+        try self.e8(0xFF);
+        try self.e8(0xCD);
+        self.cur_h -= 1;
+    }
+    fn pushConstBits(self: *JsGen, bits: u64) Error!void {
+        try self.e8(0x48);
+        try self.e8(0xB8);
+        try self.e64(bits);
+        try self.pushFrom(0);
+    }
+    fn slotOf(self: *JsGen, name: []const u8) ?usize {
+        for (self.names, 0..) |n, i| {
+            if (std.mem.eql(u8, n, name)) return i;
+        }
+        return null;
+    }
+    fn loadLocal(self: *JsGen, idx: usize) Error!void {
+        try self.e8(0x48);
+        try self.e8(0x8B);
+        try self.e8(0x85);
+        try self.e32(@intCast(idx * 8));
+        try self.pushFrom(0);
+    }
+    fn storeLocalFromTop(self: *JsGen, idx: usize) Error!void {
+        try self.loadSlot(0, -8);
+        try self.e8(0x48);
+        try self.e8(0x89);
+        try self.e8(0x85);
+        try self.e32(@intCast(idx * 8));
+    }
+    fn jumpIfFalsy(self: *JsGen, label: usize) Error!void {
+        try self.popTo(0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC0);
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0xEF);
+        try self.e8(0xC9);
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0x2F);
+        try self.e8(0xC1);
+        try self.jccLabel(0x8A, label);
+        try self.jccLabel(0x84, label);
+    }
+    fn jumpIfTruthy(self: *JsGen, label: usize) Error!void {
+        try self.popTo(0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC0);
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0xEF);
+        try self.e8(0xC9);
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0x2F);
+        try self.e8(0xC1);
+        try self.jccLabel(0x87, label);
+    }
+    fn emitCallFmod(self: *JsGen) Error!void {
+        try self.e8(0x50);
+        try self.e8(0x41);
+        try self.e8(0xFF);
+        try self.e8(0x94);
+        try self.e8(0x24);
+        try self.e32(@intCast(@offsetOf(JsJitCtx, "fmod_fn")));
+        try self.e8(0x59);
+    }
+    fn emitFloatBinop(self: *JsGen, kind: enum { add, sub, mul, div, mod }) Error!void {
+        try self.popTo(1);
+        try self.popTo(0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC9);
+        switch (kind) {
+            .add, .sub, .mul, .div => {
+                try self.e8(0xF2);
+                try self.e8(0x0F);
+                try self.e8(switch (kind) {
+                    .add => 0x58,
+                    .sub => 0x5C,
+                    .mul => 0x59,
+                    else => 0x5E,
+                });
+                try self.e8(0xC1);
+            },
+            .mod => try self.emitCallFmod(),
+        }
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x7E);
+        try self.e8(0xC0);
+        try self.pushFrom(0);
+    }
+    fn emitCmp(self: *JsGen, op: []const u8) Error!void {
+        try self.popTo(1);
+        try self.popTo(0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC9);
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0x2F);
+        try self.e8(0xC1);
+        const nanL = try self.newLabel();
+        const endL = try self.newLabel();
+        try self.jccLabel(0x8A, nanL);
+        try self.e8(0x0F);
+        try self.e8(if (std.mem.eql(u8, op, "==") or std.mem.eql(u8, op, "===")) 0x94 else if (std.mem.eql(u8, op, "!=") or std.mem.eql(u8, op, "!==")) 0x95 else if (std.mem.eql(u8, op, "<")) 0x92 else if (std.mem.eql(u8, op, ">")) 0x97 else if (std.mem.eql(u8, op, "<=")) 0x96 else 0x93);
+        try self.e8(0xC0);
+        try self.e8(0x0F);
+        try self.e8(0xB6);
+        try self.e8(0xC0);
+        try self.jmpLabel(endL);
+        try self.bind(nanL);
+        try self.e8(0xB8);
+        try self.e32(if (std.mem.eql(u8, op, "!=") or std.mem.eql(u8, op, "!==")) 1 else 0);
+        try self.bind(endL);
+        try self.e8(0xF2);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x2A);
+        try self.e8(0xC0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x7E);
+        try self.e8(0xC0);
+        try self.pushFrom(0);
+    }
+    fn emitToInt32Top(self: *JsGen) Error!void {
+        try self.popTo(0);
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC0);
+        try self.e8(0x48);
+        try self.e8(0xB8);
+        try self.e64(@bitCast(@as(f64, 4294967296.0)));
+        try self.e8(0x66);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x6E);
+        try self.e8(0xC9);
+        try self.emitCallFmod();
+        try self.e8(0xF2);
+        try self.e8(0x48);
+        try self.e8(0x0F);
+        try self.e8(0x2C);
+        try self.e8(0xC0);
+        try self.e8(0x89);
+        try self.e8(0xC0);
+        try self.pushFrom(0);
+    }
+    fn emitBitwiseBinop(self: *JsGen, kind: enum { and_, or_, xor_, shl, shr_s, shr_u }) Error!void {
+        try self.emitToInt32Top();
+        try self.popTo(1);
+        try self.emitToInt32Top();
+        try self.popTo(0);
+        switch (kind) {
+            .and_ => {
+                try self.e8(0x21);
+                try self.e8(0xC8);
+            },
+            .or_ => {
+                try self.e8(0x09);
+                try self.e8(0xC8);
+            },
+            .xor_ => {
+                try self.e8(0x31);
+                try self.e8(0xC8);
+            },
+            .shl => {
+                try self.e8(0xD3);
+                try self.e8(0xE0);
+            },
+            .shr_s => {
+                try self.e8(0xD3);
+                try self.e8(0xF8);
+            },
+            .shr_u => {
+                try self.e8(0xD3);
+                try self.e8(0xE8);
+            },
+        }
+        try self.pushFrom(0);
+    }
+    fn genExpr(self: *JsGen, e: *Expr) Error!void {
+        if (self.failed) return;
+        switch (e.*) {
+            .num => |v| try self.pushConstBits(@bitCast(v)),
+            .boolv => |b| try self.pushConstBits(@bitCast(@as(f64, if (b) 1 else 0))),
+            .undef => try self.pushConstBits(0x7FF8000000000000),
+            .nullv => {
+                try self.e8(0x31);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            .ident => |name| {
+                const idx = self.slotOf(name) orelse {
+                    self.failed = true;
+                    return;
+                };
+                try self.loadLocal(idx);
+            },
+            .unary => |u| {
+                if (std.mem.eql(u8, u.op, "-")) {
+                    try self.genExpr(u.operand);
+                    try self.popTo(0);
+                    try self.e8(0x48);
+                    try self.e8(0xB9);
+                    try self.e64(0x8000000000000000);
+                    try self.e8(0x48);
+                    try self.e8(0x31);
+                    try self.e8(0xC1);
+                    try self.pushFrom(0);
+                } else if (std.mem.eql(u8, u.op, "+")) {
+                    try self.genExpr(u.operand);
+                } else if (std.mem.eql(u8, u.op, "!")) {
+                    try self.genExpr(u.operand);
+                    try self.popTo(0);
+                    try self.e8(0x66);
+                    try self.e8(0x48);
+                    try self.e8(0x0F);
+                    try self.e8(0x6E);
+                    try self.e8(0xC0);
+                    try self.e8(0x66);
+                    try self.e8(0x0F);
+                    try self.e8(0xEF);
+                    try self.e8(0xC9);
+                    try self.e8(0x66);
+                    try self.e8(0x0F);
+                    try self.e8(0x2F);
+                    try self.e8(0xC1);
+                    const l1 = try self.newLabel();
+                    const l2 = try self.newLabel();
+                    try self.jccLabel(0x8A, l1);
+                    try self.jccLabel(0x84, l1);
+                    try self.e8(0x31);
+                    try self.e8(0xC0);
+                    try self.jmpLabel(l2);
+                    try self.bind(l1);
+                    try self.e8(0xB8);
+                    try self.e32(1);
+                    try self.bind(l2);
+                    try self.e8(0xF2);
+                    try self.e8(0x48);
+                    try self.e8(0x0F);
+                    try self.e8(0x2A);
+                    try self.e8(0xC0);
+                    try self.e8(0x66);
+                    try self.e8(0x48);
+                    try self.e8(0x0F);
+                    try self.e8(0x7E);
+                    try self.e8(0xC0);
+                    try self.pushFrom(0);
+                } else if (std.mem.eql(u8, u.op, "~")) {
+                    try self.genExpr(u.operand);
+                    try self.emitToInt32Top();
+                    try self.popTo(0);
+                    try self.e8(0xF7);
+                    try self.e8(0xD0);
+                    try self.pushFrom(0);
+                } else {
+                    self.failed = true;
+                }
+            },
+            .update => |u| {
+                if (u.target.* != .ident) {
+                    self.failed = true;
+                    return;
+                }
+                const idx = self.slotOf(u.target.ident) orelse {
+                    self.failed = true;
+                    return;
+                };
+                const is_inc = std.mem.eql(u8, u.op, "++");
+                if (!is_inc and !std.mem.eql(u8, u.op, "--")) {
+                    self.failed = true;
+                    return;
+                }
+                try self.loadLocal(idx);
+                if (u.prefix) {
+                    try self.pushConstBits(@bitCast(@as(f64, 1)));
+                    try self.emitFloatBinop(if (is_inc) .add else .sub);
+                    try self.loadSlot(0, -8);
+                    try self.pushFrom(0);
+                    try self.storeLocalFromTop(idx);
+                } else {
+                    try self.loadSlot(0, -8);
+                    try self.pushFrom(0);
+                    try self.pushConstBits(@bitCast(@as(f64, 1)));
+                    try self.emitFloatBinop(if (is_inc) .add else .sub);
+                    try self.storeLocalFromTop(idx);
+                }
+            },
+            .binary => |b| {
+                if (std.mem.eql(u8, b.op, "&&")) {
+                    try self.genExpr(b.l);
+                    const endL = try self.newLabel();
+                    try self.loadSlot(0, -8);
+                    try self.e8(0x66);
+                    try self.e8(0x48);
+                    try self.e8(0x0F);
+                    try self.e8(0x6E);
+                    try self.e8(0xC0);
+                    try self.e8(0x66);
+                    try self.e8(0x0F);
+                    try self.e8(0xEF);
+                    try self.e8(0xC9);
+                    try self.e8(0x66);
+                    try self.e8(0x0F);
+                    try self.e8(0x2F);
+                    try self.e8(0xC1);
+                    try self.jccLabel(0x8A, endL);
+                    try self.jccLabel(0x84, endL);
+                    try self.dropTop();
+                    try self.genExpr(b.r);
+                    try self.bind(endL);
+                } else if (std.mem.eql(u8, b.op, "||")) {
+                    try self.genExpr(b.l);
+                    const doR = try self.newLabel();
+                    const endL = try self.newLabel();
+                    try self.loadSlot(0, -8);
+                    try self.e8(0x66);
+                    try self.e8(0x48);
+                    try self.e8(0x0F);
+                    try self.e8(0x6E);
+                    try self.e8(0xC0);
+                    try self.e8(0x66);
+                    try self.e8(0x0F);
+                    try self.e8(0xEF);
+                    try self.e8(0xC9);
+                    try self.e8(0x66);
+                    try self.e8(0x0F);
+                    try self.e8(0x2F);
+                    try self.e8(0xC1);
+                    try self.jccLabel(0x8A, doR);
+                    try self.jccLabel(0x84, doR);
+                    try self.jmpLabel(endL);
+                    try self.bind(doR);
+                    try self.dropTop();
+                    try self.genExpr(b.r);
+                    try self.bind(endL);
+                } else if (std.mem.eql(u8, b.op, "+")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitFloatBinop(.add);
+                } else if (std.mem.eql(u8, b.op, "-")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitFloatBinop(.sub);
+                } else if (std.mem.eql(u8, b.op, "*")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitFloatBinop(.mul);
+                } else if (std.mem.eql(u8, b.op, "/")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitFloatBinop(.div);
+                } else if (std.mem.eql(u8, b.op, "%")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitFloatBinop(.mod);
+                } else if (std.mem.eql(u8, b.op, "==") or std.mem.eql(u8, b.op, "===") or std.mem.eql(u8, b.op, "!=") or std.mem.eql(u8, b.op, "!==") or std.mem.eql(u8, b.op, "<") or std.mem.eql(u8, b.op, "<=") or std.mem.eql(u8, b.op, ">") or std.mem.eql(u8, b.op, ">=")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitCmp(b.op);
+                } else if (std.mem.eql(u8, b.op, "&")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitBitwiseBinop(.and_);
+                } else if (std.mem.eql(u8, b.op, "|")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitBitwiseBinop(.or_);
+                } else if (std.mem.eql(u8, b.op, "^")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitBitwiseBinop(.xor_);
+                } else if (std.mem.eql(u8, b.op, "<<")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitBitwiseBinop(.shl);
+                } else if (std.mem.eql(u8, b.op, ">>")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitBitwiseBinop(.shr_s);
+                } else if (std.mem.eql(u8, b.op, ">>>")) {
+                    try self.genExpr(b.l);
+                    try self.genExpr(b.r);
+                    try self.emitBitwiseBinop(.shr_u);
+                } else {
+                    self.failed = true;
+                }
+            },
+            .assign => |a| {
+                if (a.target.* != .ident) {
+                    self.failed = true;
+                    return;
+                }
+                const idx = self.slotOf(a.target.ident) orelse {
+                    self.failed = true;
+                    return;
+                };
+                if (std.mem.eql(u8, a.op, "=")) {
+                    try self.genExpr(a.value);
+                    try self.storeLocalFromTop(idx);
+                } else {
+                    try self.loadLocal(idx);
+                    try self.genExpr(a.value);
+                    if (std.mem.eql(u8, a.op, "+=")) {
+                        try self.emitFloatBinop(.add);
+                    } else if (std.mem.eql(u8, a.op, "-=")) {
+                        try self.emitFloatBinop(.sub);
+                    } else if (std.mem.eql(u8, a.op, "*=")) {
+                        try self.emitFloatBinop(.mul);
+                    } else if (std.mem.eql(u8, a.op, "/=")) {
+                        try self.emitFloatBinop(.div);
+                    } else if (std.mem.eql(u8, a.op, "%=")) {
+                        try self.emitFloatBinop(.mod);
+                    } else if (std.mem.eql(u8, a.op, "&=")) {
+                        try self.emitBitwiseBinop(.and_);
+                    } else if (std.mem.eql(u8, a.op, "|=")) {
+                        try self.emitBitwiseBinop(.or_);
+                    } else if (std.mem.eql(u8, a.op, "^=")) {
+                        try self.emitBitwiseBinop(.xor_);
+                    } else if (std.mem.eql(u8, a.op, "<<=")) {
+                        try self.emitBitwiseBinop(.shl);
+                    } else if (std.mem.eql(u8, a.op, ">>=")) {
+                        try self.emitBitwiseBinop(.shr_s);
+                    } else if (std.mem.eql(u8, a.op, ">>>=")) {
+                        try self.emitBitwiseBinop(.shr_u);
+                    } else {
+                        self.failed = true;
+                        return;
+                    }
+                    try self.loadSlot(0, -8);
+                    try self.pushFrom(0);
+                    try self.storeLocalFromTop(idx);
+                }
+            },
+            .cond => |c| {
+                try self.genExpr(c.c);
+                const elseL = try self.newLabel();
+                const endL = try self.newLabel();
+                try self.jumpIfFalsy(elseL);
+                try self.genExpr(c.t);
+                try self.jmpLabel(endL);
+                try self.bind(elseL);
+                try self.genExpr(c.f);
+                try self.bind(endL);
+            },
+            .seq => |items| {
+                for (items, 0..) |it, i| {
+                    try self.genExpr(it);
+                    if (i + 1 < items.len) try self.dropTop();
+                }
+                if (items.len == 0) {
+                    try self.e8(0x31);
+                    try self.e8(0xC0);
+                    try self.pushFrom(0);
+                }
+            },
+            else => self.failed = true,
+        }
+    }
+    fn genStmt(self: *JsGen, s: *Stmt) Error!void {
+        if (self.failed) return;
+        switch (s.*) {
+            .empty => {},
+            .block => |b| {
+                for (b) |c| try self.genStmt(c);
+            },
+            .var_decl => |vd| {
+                for (vd.items) |it| {
+                    if (it.pattern != null) {
+                        self.failed = true;
+                        return;
+                    }
+                    const idx = self.slotOf(it.name) orelse {
+                        self.failed = true;
+                        return;
+                    };
+                    if (it.init) |init| {
+                        try self.genExpr(init);
+                        try self.popTo(0);
+                        try self.e8(0x48);
+                        try self.e8(0x89);
+                        try self.e8(0x85);
+                        try self.e32(@intCast(idx * 8));
+                    }
+                }
+            },
+            .expr => |e| {
+                try self.genExpr(e);
+                try self.dropTop();
+            },
+            .if_ => |v| {
+                const elseL = try self.newLabel();
+                const endL = try self.newLabel();
+                try self.genExpr(v.cond);
+                try self.jumpIfFalsy(elseL);
+                try self.genStmt(v.then_);
+                try self.jmpLabel(endL);
+                try self.bind(elseL);
+                if (v.else_) |els| try self.genStmt(els);
+                try self.bind(endL);
+            },
+            .while_ => |v| {
+                const condL = try self.newLabel();
+                const endL = try self.newLabel();
+                try self.bind(condL);
+                try self.genExpr(v.cond);
+                try self.jumpIfFalsy(endL);
+                try self.loops.append(self.alloc, .{ .break_label = endL, .continue_label = condL });
+                try self.genStmt(v.body);
+                _ = self.loops.pop();
+                try self.jmpLabel(condL);
+                try self.bind(endL);
+            },
+            .do_while => |v| {
+                const bodyL = try self.newLabel();
+                const condL = try self.newLabel();
+                const endL = try self.newLabel();
+                try self.bind(bodyL);
+                try self.loops.append(self.alloc, .{ .break_label = endL, .continue_label = condL });
+                try self.genStmt(v.body);
+                _ = self.loops.pop();
+                try self.bind(condL);
+                try self.genExpr(v.cond);
+                try self.jumpIfTruthy(bodyL);
+                try self.bind(endL);
+            },
+            .for_ => |v| {
+                if (v.init) |init| try self.genStmt(init);
+                const condL = try self.newLabel();
+                const updL = try self.newLabel();
+                const endL = try self.newLabel();
+                try self.bind(condL);
+                if (v.cond) |c| {
+                    try self.genExpr(c);
+                    try self.jumpIfFalsy(endL);
+                }
+                try self.loops.append(self.alloc, .{ .break_label = endL, .continue_label = updL });
+                try self.genStmt(v.body);
+                _ = self.loops.pop();
+                try self.bind(updL);
+                if (v.update) |u| {
+                    try self.genExpr(u);
+                    try self.dropTop();
+                }
+                try self.jmpLabel(condL);
+                try self.bind(endL);
+            },
+            .return_ => |e| {
+                if (e) |ex| {
+                    try self.genExpr(ex);
+                } else {
+                    try self.e8(0x31);
+                    try self.e8(0xC0);
+                    try self.pushFrom(0);
+                }
+                try self.popTo(0);
+                try self.e8(0x66);
+                try self.e8(0x48);
+                try self.e8(0x0F);
+                try self.e8(0x7E);
+                try self.e8(0xC0);
+                try self.jmpLabel(self.epilogue);
+            },
+            .break_ => |label| {
+                if (label.len > 0 or self.loops.items.len == 0) {
+                    self.failed = true;
+                    return;
+                }
+                try self.jmpLabel(self.loops.items[self.loops.items.len - 1].break_label);
+            },
+            .continue_ => |label| {
+                if (label.len > 0 or self.loops.items.len == 0) {
+                    self.failed = true;
+                    return;
+                }
+                try self.jmpLabel(self.loops.items[self.loops.items.len - 1].continue_label);
+            },
+            else => self.failed = true,
+        }
+    }
+    fn emitPrologue(self: *JsGen) Error!void {
+        try self.e8(0x53);
+        try self.e8(0x55);
+        try self.e8(0x41);
+        try self.e8(0x54);
+        try self.e8(0x41);
+        try self.e8(0x55);
+        try self.e8(0x41);
+        try self.e8(0x56);
+        try self.e8(0x41);
+        try self.e8(0x57);
+        if (builtin.os.tag == .windows) {
+            try self.e8(0x4C);
+            try self.e8(0x8B);
+            try self.e8(0xE1);
+        } else {
+            try self.e8(0x4C);
+            try self.e8(0x8B);
+            try self.e8(0xE7);
+        }
+        try self.e8(0x49);
+        try self.e8(0x8B);
+        try self.e8(0x9C);
+        try self.e8(0x24);
+        try self.e32(@intCast(@offsetOf(JsJitCtx, "stack")));
+        try self.e8(0x49);
+        try self.e8(0x8B);
+        try self.e8(0xAC);
+        try self.e8(0x24);
+        try self.e32(@intCast(@offsetOf(JsJitCtx, "locals")));
+        try self.e8(0x49);
+        try self.e8(0xC7);
+        try self.e8(0xC5);
+        try self.e32(0);
+    }
+    fn emitEpilogue(self: *JsGen) Error!void {
+        try self.e8(0x41);
+        try self.e8(0x5F);
+        try self.e8(0x41);
+        try self.e8(0x5E);
+        try self.e8(0x41);
+        try self.e8(0x5D);
+        try self.e8(0x41);
+        try self.e8(0x5C);
+        try self.e8(0x5D);
+        try self.e8(0x5B);
+        try self.e8(0xC3);
+    }
+};
+fn collectJsStmt(alloc: std.mem.Allocator, names: *std.ArrayList([]const u8), s: *Stmt, top: bool) ?void {
+    switch (s.*) {
+        .block => |b| {
+            for (b) |c| collectJsStmt(alloc, names, c, false) orelse return null;
+        },
+        .var_decl => |vd| {
+            if (!top and !std.mem.eql(u8, vd.kind, "var")) return null;
+            for (vd.items) |it| {
+                if (it.pattern != null or it.name.len == 0) return null;
+                for (names.items) |n| {
+                    if (std.mem.eql(u8, n, it.name)) return null;
+                }
+                names.append(alloc, it.name) catch return null;
+            }
+        },
+        .if_ => |v| {
+            collectJsStmt(alloc, names, v.then_, false) orelse return null;
+            if (v.else_) |e| collectJsStmt(alloc, names, e, false) orelse return null;
+        },
+        .while_ => |v| collectJsStmt(alloc, names, v.body, false) orelse return null,
+        .do_while => |v| collectJsStmt(alloc, names, v.body, false) orelse return null,
+        .for_ => |v| {
+            if (v.init) |init| collectJsStmt(alloc, names, init, false) orelse return null;
+            collectJsStmt(alloc, names, v.body, false) orelse return null;
+        },
+        .func_decl, .class_decl, .try_, .switch_, .for_inof, .labeled, .throw_ => return null,
+        else => {},
+    }
+    return {};
+}
+fn allocExecJs(bytes: []const u8) ?JsJitFn {
+    const len: usize = (bytes.len + 4095) & ~@as(usize, 4095);
+    const ptr: [*]u8 = if (builtin.os.tag == .windows) blk: {
+        const p = VirtualAlloc(null, len, 0x1000 | 0x2000, 0x40) orelse return null;
+        break :blk p;
+    } else if (builtin.os.tag == .linux) blk: {
+        const prot: std.posix.PROT = @bitCast(@as(u32, 1 | 2 | 4));
+        const flags: std.posix.MAP = @bitCast(@as(u32, 0x02 | 0x20));
+        const m = std.posix.mmap(null, len, prot, flags, -1, 0) catch return null;
+        break :blk m.ptr;
+    } else return null;
+    @memcpy(ptr[0..bytes.len], bytes);
+    const f: JsJitFn = @ptrCast(@alignCast(ptr));
+    return f;
+}
+fn compileJsJit(e: *Engine, f: *Func) ?JsJitFn {
+    if (!jsJitSupported() or !e.jit_enabled) return null;
+    if (f.async_flag or f.generator or f.native != null or f.bound_target != null) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (f.params) |pm| {
+        if (pm.pattern != null or pm.default != null or pm.rest or pm.name.len == 0) return null;
+        for (names.items) |n| {
+            if (std.mem.eql(u8, n, pm.name)) return null;
+        }
+        names.append(e.alloc, pm.name) catch return null;
+    }
+    if (f.body_expr == null) {
+        if (f.body.len == 0) return null;
+        if (f.body[f.body.len - 1].* != .return_) return null;
+        for (f.body) |s| {
+            collectJsStmt(e.alloc, &names, s, true) orelse return null;
+        }
+    }
+    var g = JsGen{ .alloc = e.alloc, .names = names.items };
+    g.epilogue = g.newLabel() catch return null;
+    g.emitPrologue() catch return null;
+    if (f.body_expr) |ex| {
+        g.genExpr(ex) catch return null;
+        g.popTo(0) catch return null;
+        g.e8(0x66) catch return null;
+        g.e8(0x48) catch return null;
+        g.e8(0x0F) catch return null;
+        g.e8(0x7E) catch return null;
+        g.e8(0xC0) catch return null;
+        g.jmpLabel(g.epilogue) catch return null;
+    } else {
+        for (f.body) |s| g.genStmt(s) catch return null;
+        if (g.failed) return null;
+        g.e8(0x66) catch return null;
+        g.e8(0x0F) catch return null;
+        g.e8(0x57) catch return null;
+        g.e8(0xC0) catch return null;
+        g.jmpLabel(g.epilogue) catch return null;
+    }
+    if (g.failed) return null;
+    g.bind(g.epilogue) catch return null;
+    g.emitEpilogue() catch return null;
+    const bytes = g.code.toOwnedSlice(e.alloc) catch return null;
+    f.jit_nlocals = @intCast(names.items.len);
+    f.jit_stacksz = @intCast(g.max_h + 8);
+    return allocExecJs(bytes);
+}
+fn tryRunJsJit(e: *Engine, f: *Func, args: []const Value) ?Value {
+    if (f.jit_fn) |jf| {
+        if (args.len < f.params.len) return null;
+        for (f.params, 0..) |_, i| {
+            if (args[i] != .num) return null;
+        }
+        const locals = e.alloc.alloc(i64, f.jit_nlocals) catch return null;
+        defer e.alloc.free(locals);
+        for (locals) |*l| l.* = @bitCast(@as(u64, 0x7FF8000000000000));
+        for (f.params, 0..) |_, i| locals[i] = @bitCast(args[i].num);
+        const stack = e.alloc.alloc(i64, f.jit_stacksz) catch return null;
+        defer e.alloc.free(stack);
+        @memset(stack, 0);
+        var ctx = JsJitCtx{ .locals = locals.ptr, .stack = stack.ptr, .fmod_fn = &jsFmod };
+        return .{ .num = jf(&ctx) };
+    }
+    if (!jsJitSupported() or !e.jit_enabled) return null;
+    f.jit_calls += 1;
+    if (f.jit_calls >= 16 and !f.jit_tried) {
+        f.jit_tried = true;
+        if (compileJsJit(e, f)) |jf| {
+            f.jit_fn = jf;
+            return tryRunJsJit(e, f, args);
+        }
+    }
+    return null;
+}
+test "js jit numeric equivalence" {
+    if (!jsJitSupported()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try Engine.create(a);
+    _ = try e.evalScript("function sum(n){ var s=0; var i=0; while(i<n){ s+=i; i++; } return s; }");
+    const r0 = try e.evalScript("sum(100)");
+    try std.testing.expectEqual(@as(f64, 4950), r0.num);
+    for (0..30) |_| {
+        const r = try e.evalScript("sum(1000)");
+        try std.testing.expectEqual(@as(f64, 499500), r.num);
+    }
+    const sf = e.global.props.get("sum").?.obj.func.?;
+    try std.testing.expect(sf.jit_fn != null);
+    e.jit_enabled = false;
+    const t0 = nowNs();
+    const ri = try e.evalScript("var t1=0; for(var k=0;k<200;k++) t1+=sum(50000); t1");
+    const interp_ns = nowNs() - t0;
+    e.jit_enabled = true;
+    const t1n = nowNs();
+    const rj = try e.evalScript("var t2=0; for(var k=0;k<200;k++) t2+=sum(50000); t2");
+    const jit_ns = nowNs() - t1n;
+    try std.testing.expectEqual(ri.num, rj.num);
+    std.debug.print("js jit bench sum50kx200: interp {d:.2}ms jit {d:.2}ms speedup x{d:.2}\n", .{ @as(f64, @floatFromInt(interp_ns)) / 1e6, @as(f64, @floatFromInt(jit_ns)) / 1e6, @as(f64, @floatFromInt(interp_ns)) / @as(f64, @floatFromInt(@max(@as(i64, 1), jit_ns))) });
+    _ = try e.evalScript("function f2(x){ return x%3 + (x<10 ? 100 : 200); }");
+    for (0..25) |_| {
+        const r = try e.evalScript("f2(10)");
+        try std.testing.expectEqual(@as(f64, 201), r.num);
+    }
+    const f2v = e.global.props.get("f2").?.obj.func.?;
+    try std.testing.expect(f2v.jit_fn != null);
+    const r5 = try e.evalScript("f2(5)");
+    try std.testing.expectEqual(@as(f64, 102), r5.num);
+    _ = try e.evalScript("function f3(x){ let y=x*2; y++; ++y; return y; }");
+    for (0..25) |_| {
+        const r = try e.evalScript("f3(10)");
+        try std.testing.expectEqual(@as(f64, 23), r.num);
+    }
+    _ = try e.evalScript("function neg(x){ return -x + ~x; }");
+    for (0..25) |_| {
+        const r = try e.evalScript("neg(5)");
+        try std.testing.expectEqual(@as(f64, -11), r.num);
+    }
+    const rs = try e.evalScript("typeof sum(100)");
+    try std.testing.expectEqualSlices(u8, "number", rs.str);
+}
 pub fn callValue(e: *Engine, callee: Value, this_in: Value, args_in: []const Value) Error!Value {
     if (callee != .obj) {
         if (std.c.getenv("SLEEPYCAT_JS_DEBUG")) |_| {
@@ -2198,6 +3128,7 @@ pub fn callValue(e: *Engine, callee: Value, this_in: Value, args_in: []const Val
         resolvePromise(e, p, res);
         return .{ .obj = p };
     }
+    if (tryRunJsJit(e, f, args_in)) |res| return res;
     return executeAst(e, f, this_in, args_in);
 }
 fn callAstDirect(e: *Engine, f: *Func, this_in: Value, args: []const Value) Error!Value {
