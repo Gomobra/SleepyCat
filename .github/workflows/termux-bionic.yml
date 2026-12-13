@@ -18,7 +18,7 @@ jobs:
           curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
           tar -xf "$W/zig.tar.xz" -C "$W"
           ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
-          printf '#!/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
+          printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
           zig version
       - name: Unduh sumber
