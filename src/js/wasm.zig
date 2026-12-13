@@ -6879,6 +6879,125 @@ const A64Gen = struct {
         try self.e32(wAddReg(true, 23, 25, 23));
         try self.e32(0x3D800000 | (23 << 5) | 0);
     }
+    fn simdShuffleA(self: *A64Gen) Error!void {
+        try self.popV128IntoA(2);
+        try self.popV128IntoA(1);
+        try self.popV128IntoA(0);
+        try self.e32(0x4E022000);
+        try self.pushV128FromA(0);
+    }
+    fn simdSwizzleA(self: *A64Gen) Error!void {
+        try self.popV128IntoA(2);
+        try self.popV128IntoA(0);
+        try self.e32(0x4E020000);
+        try self.pushV128FromA(0);
+    }
+    fn simdNotA(self: *A64Gen) Error!void {
+        try self.popV128IntoA(0);
+        try self.movImm64(23, 0xFFFFFFFFFFFFFFFF);
+        try self.e32(0x4E080C00 | (23 << 5) | 1);
+        try self.e32(0x6E201C00 | (1 << 16) | (0 << 5) | 0);
+        try self.pushV128FromA(0);
+    }
+    fn simdBitselectA(self: *A64Gen) Error!void {
+        try self.popV128IntoA(2);
+        try self.popV128IntoA(1);
+        try self.popV128IntoA(0);
+        try self.e32(0x4E201C00 | (2 << 16) | (0 << 5) | 0);
+        try self.e32(0x4E601C00 | (2 << 16) | (1 << 5) | 1);
+        try self.e32(0x4EA01C00 | (1 << 16) | (0 << 5) | 0);
+        try self.pushV128FromA(0);
+    }
+    fn simdAnyTrueA(self: *A64Gen) Error!void {
+        try self.popV128IntoA(0);
+        try self.e32(0x4E083C00 | 23);
+        try self.e32(0x4E183C00 | (24 << 5) | 24);
+        try self.e32(0xAA000000 | (24 << 16) | (23 << 5) | 23);
+        try self.cmpImm(23, 0);
+        try self.e32(0x9A800400 | (31 << 16) | (31 << 5) | 23);
+        try self.pushFrom(23);
+    }
+    fn simdBitmaskCoreA(self: *A64Gen, sz: usize) Error!void {
+        try self.movImm64(27, 0);
+        const lanes = 16 / sz;
+        for (0..lanes) |lane| {
+            try self.addrSlot(@intCast(-16 + @as(i64, @intCast(lane * sz))));
+            const lbase: u32 = switch (sz) {
+                1 => 0x39400000,
+                2 => 0x79400000,
+                4 => 0xB9400000,
+                else => 0xF9400000,
+            };
+            try self.e32(lbase | (24 << 5) | 24);
+            const top: u32 = @intCast(sz * 8 - 1);
+            if (sz == 8) {
+                try self.e32(0xD3400000 | (top << 16) | (top << 10) | (24 << 5) | 24);
+            } else {
+                try self.e32(0x53000000 | (top << 16) | (top << 10) | (24 << 5) | 24);
+            }
+            if (lane > 0) {
+                const sh: u32 = @intCast(lane);
+                try self.e32(0xD3400000 | ((64 - sh) << 16) | ((63 - sh) << 10) | (24 << 5) | 24);
+            }
+            try self.e32(0xAA000000 | (24 << 16) | (27 << 5) | 27);
+        }
+        try self.subImm(22, 22, 2);
+        self.cur_h -= 2;
+    }
+    fn simdAllTrueA(self: *A64Gen, sz: usize) Error!void {
+        try self.simdBitmaskCoreA(sz);
+        try self.movImm64(24, @intCast((@as(u64, 1) << @intCast(16 / sz)) - 1));
+        try self.e32(wCmpReg(true, 27, 24));
+        try self.e32(0x9A800400 | (31 << 16) | (31 << 5) | 27);
+        try self.pushFrom(27);
+    }
+    fn simdShiftA(self: *A64Gen, sz: usize, kind: enum { shl, shr_s, shr_u }) Error!void {
+        try self.popTo(23);
+        try self.movImm64(24, @intCast(sz * 8 - 1));
+        try self.e32(0x8A000000 | (24 << 16) | (23 << 5) | 23);
+        if (kind != .shl) {
+            if (sz == 8) {
+                try self.e32(0xCB000000 | (23 << 16) | (31 << 5) | 23);
+            } else {
+                try self.e32(0x4B000000 | (23 << 16) | (31 << 5) | 23);
+            }
+        }
+        try self.popV128IntoA(0);
+        const dupbase: u32 = switch (sz) {
+            1 => 0x4E010C00,
+            2 => 0x4E020C00,
+            4 => 0x4E040C00,
+            else => 0x4E080C00,
+        };
+        try self.e32(dupbase | (23 << 5) | 1);
+        const base: u32 = switch (sz) {
+            1 => if (kind == .shr_u) @as(u32, 0x6E204400) else @as(u32, 0x4E204400),
+            2 => if (kind == .shr_u) @as(u32, 0x6E604400) else @as(u32, 0x4E604400),
+            4 => if (kind == .shr_u) @as(u32, 0x6EA04400) else @as(u32, 0x4EA04400),
+            else => if (kind == .shr_u) @as(u32, 0x6EE04400) else @as(u32, 0x4EE04400),
+        };
+        try self.e32(base | (1 << 16) | (0 << 5) | 0);
+        try self.pushV128FromA(0);
+    }
+    fn simdNarrowA(self: *A64Gen, signed: bool, is_dw: bool) Error!void {
+        try self.popV128IntoA(1);
+        try self.popV128IntoA(0);
+        const b1: u32 = if (is_dw) (if (signed) @as(u32, 0x0E614800) else @as(u32, 0x2E614800)) else (if (signed) @as(u32, 0x0E214800) else @as(u32, 0x2E214800));
+        const b2: u32 = if (is_dw) (if (signed) @as(u32, 0x4E614800) else @as(u32, 0x6E614800)) else (if (signed) @as(u32, 0x4E214800) else @as(u32, 0x6E214800));
+        try self.e32(b1 | (0 << 5) | 2);
+        try self.e32(b2 | (1 << 5) | 2);
+        try self.pushV128FromA(2);
+    }
+    fn simdExtendA(self: *A64Gen, src_sz: usize, high: bool, signed: bool) Error!void {
+        try self.popV128IntoA(0);
+        const w: u32 = switch (src_sz) {
+            1 => if (signed) (if (high) @as(u32, 0x4F08A400) else @as(u32, 0x0F08A400)) else (if (high) @as(u32, 0x6F08A400) else @as(u32, 0x2F08A400)),
+            2 => if (signed) (if (high) @as(u32, 0x4F10A400) else @as(u32, 0x0F10A400)) else (if (high) @as(u32, 0x6F10A400) else @as(u32, 0x2F10A400)),
+            else => if (signed) (if (high) @as(u32, 0x4F20A400) else @as(u32, 0x0F20A400)) else (if (high) @as(u32, 0x6F20A400) else @as(u32, 0x2F20A400)),
+        };
+        try self.e32(w);
+        try self.pushV128FromA(0);
+    }
     fn walkSeq(self: *A64Gen, seq: []const Instr) Error!void {
         for (seq) |ins| {
             if (self.failed) return;
@@ -7423,6 +7542,151 @@ const A64Gen = struct {
                 _ = try self.vpopA();
                 try self.vstack.append(self.alloc, .v128);
                 try self.simdBinopA(0x6E60FC00, false, false);
+            },
+            0x20D => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.popV128IntoA(1);
+                try self.popV128IntoA(0);
+                try self.movImm64(23, std.mem.readInt(u64, ins.imm.bytes16[0..8], .little));
+                try self.pushFrom(23);
+                try self.movImm64(23, std.mem.readInt(u64, ins.imm.bytes16[8..16], .little));
+                try self.pushFrom(23);
+                try self.popV128IntoA(2);
+                try self.e32(0x4E022000);
+                try self.pushV128FromA(0);
+            },
+            0x20E => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdSwizzleA();
+            },
+            0x24D => {
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdNotA();
+            },
+            0x24E => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBinopA(0x4E211C00, false, false);
+            },
+            0x24F => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBinopA(0x4E611C00, false, false);
+            },
+            0x250 => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBinopA(0x4EA11C00, false, false);
+            },
+            0x251 => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBinopA(0x6E211C00, false, false);
+            },
+            0x252 => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBitselectA();
+            },
+            0x253 => {
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .i32);
+                try self.simdAnyTrueA();
+            },
+            0x263, 0x283, 0x2A3, 0x2C3 => {
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .i32);
+                const sz: usize = switch (ins.op) {
+                    0x263 => 1,
+                    0x283 => 2,
+                    0x2A3 => 4,
+                    else => 8,
+                };
+                try self.simdAllTrueA(sz);
+            },
+            0x264, 0x284, 0x2A4, 0x2C4 => {
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .i32);
+                const sz: usize = switch (ins.op) {
+                    0x264 => 1,
+                    0x284 => 2,
+                    0x2A4 => 4,
+                    else => 8,
+                };
+                try self.simdBitmaskCoreA(sz);
+                try self.pushFrom(27);
+            },
+            0x265, 0x266, 0x285, 0x286 => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdNarrowA(ins.op == 0x265 or ins.op == 0x285, ins.op >= 0x285);
+            },
+            0x287...0x28A, 0x2A7...0x2AA, 0x2C7...0x2CA => {
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                const src_sz: usize = if (ins.op < 0x290) 1 else if (ins.op < 0x2B0) 2 else 4;
+                const high = (ins.op % 4) == 0 or (ins.op % 4) == 2;
+                try self.simdExtendA(src_sz, high, (ins.op % 4) == 3 or (ins.op % 4) == 0);
+            },
+            0x26B, 0x28B, 0x2AB, 0x2CB => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                const sz: usize = switch (ins.op) {
+                    0x26B => 1,
+                    0x28B => 2,
+                    0x2AB => 4,
+                    else => 8,
+                };
+                try self.simdShiftA(sz, .shl);
+            },
+            0x26C, 0x28C, 0x2AC, 0x2CC => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                const sz: usize = switch (ins.op) {
+                    0x26C => 1,
+                    0x28C => 2,
+                    0x2AC => 4,
+                    else => 8,
+                };
+                try self.simdShiftA(sz, .shr_s);
+            },
+            0x26D, 0x28D, 0x2AD, 0x2CD => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                const sz: usize = switch (ins.op) {
+                    0x26D => 1,
+                    0x28D => 2,
+                    0x2AD => 4,
+                    else => 8,
+                };
+                try self.simdShiftA(sz, .shr_u);
+            },
+            0x2CE => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBinopA(0x4EE08400, false, false);
+            },
+            0x2D1 => {
+                _ = try self.vpopA();
+                _ = try self.vpopA();
+                try self.vstack.append(self.alloc, .v128);
+                try self.simdBinopA(0x6EE08400, false, false);
             },
             else => self.failed = true,
         }
@@ -9068,4 +9332,180 @@ test "wasm jit aarch64 simd" {
         try std.testing.expectEqual(@as(i32, 10), r[0].toI32());
     }
     try std.testing.expect(inst.jit_fns[5] != null);
+}
+test "wasm jit aarch64 simd2" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        5,
+        0x60, 1, 0x7B, 1, 0x7F,
+        0x60, 2, 0x7B, 0x7B, 1, 0x7B,
+        0x60, 3, 0x7B, 0x7B, 0x7B, 1, 0x7B,
+        0x60, 2, 0x7B, 0x7F, 1, 0x7B,
+        0x60, 1, 0x7B, 1, 0x7B,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 16, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3, 4, 4 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 16);
+    const bodies = [_][]const u8{
+        &.{ 0, 0x20, 0, 0xFD, 0xA4, 0x01, 0x0B },
+        &.{ 0, 0x20, 0, 0xFD, 0x53, 0x0B },
+        &.{ 0, 0x20, 0, 0xFD, 0x64, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x0D, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x0E, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0x20, 2, 0xFD, 0x52, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x4F, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x6B, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x6C, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0xAD, 0x01, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0xCC, 0x01, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0xCE, 0x01, 0x0B },
+        &.{ 0, 0x20, 0, 0xFD, 0x87, 0x01, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x8A, 0x01, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0xFD, 0x65, 0x0B },
+        &.{ 0, 0x20, 0, 0xFD, 0xA3, 0x01, 0x0B },
+    };
+    for (bodies) |bd| try tCodeFunc(&code, a, bd);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 0, &.{WVal.v128v(tI32Lanes(.{ @bitCast(@as(u32, 0x80000000)), -1, 0, 5 }))});
+        try std.testing.expectEqual(@as(i32, 3), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[0] != null);
+    for (0..10) |_| {
+        const r0 = try callFunc(a, inst, 1, &.{WVal.v128v(tI32Lanes(.{ 0, 0, 0, 0 }))});
+        try std.testing.expectEqual(@as(i32, 0), r0[0].toI32());
+        const r1 = try callFunc(a, inst, 1, &.{WVal.v128v(tI32Lanes(.{ 0, 0, 1, 0 }))});
+        try std.testing.expectEqual(@as(i32, 1), r1[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[1] != null);
+    for (0..10) |_| {
+        var bb: [16]u8 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        bb[0] = 0x80;
+        bb[2] = 0xFF;
+        bb[4] = 0x80;
+        const r = try callFunc(a, inst, 2, &.{WVal.v128v(bb)});
+        try std.testing.expectEqual(@as(i32, 21), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[2] != null);
+    for (0..10) |_| {
+        var aa: [16]u8 = undefined;
+        var bb: [16]u8 = undefined;
+        for (0..16) |i| {
+            aa[i] = @intCast(i + 1);
+            bb[i] = @intCast(101 + i);
+        }
+        const r = try callFunc(a, inst, 3, &.{ WVal.v128v(aa), WVal.v128v(bb) });
+        var exp: [16]u8 = undefined;
+        for (0..16) |i| exp[i] = bb[15 - i];
+        try std.testing.expectEqualSlices(u8, &exp, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[3] != null);
+    for (0..10) |_| {
+        var aa: [16]u8 = undefined;
+        var bb: [16]u8 = undefined;
+        for (0..16) |i| {
+            aa[i] = @intCast(i + 1);
+            bb[i] = @intCast(15 - i);
+        }
+        const r = try callFunc(a, inst, 4, &.{ WVal.v128v(aa), WVal.v128v(bb) });
+        var exp: [16]u8 = undefined;
+        for (0..16) |i| exp[i] = @intCast(16 - i);
+        try std.testing.expectEqualSlices(u8, &exp, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[4] != null);
+    for (0..10) |_| {
+        var va: [16]u8 = undefined;
+        var vb: [16]u8 = undefined;
+        var vc: [16]u8 = undefined;
+        for (0..16) |i| {
+            va[i] = 0xFF;
+            vb[i] = 0x11;
+            vc[i] = if (i % 2 == 0) 0xFF else 0x00;
+        }
+        const r = try callFunc(a, inst, 5, &.{ WVal.v128v(va), WVal.v128v(vb), WVal.v128v(vc) });
+        var exp: [16]u8 = undefined;
+        for (0..16) |i| exp[i] = if (i % 2 == 0) 0xFF else 0x11;
+        try std.testing.expectEqualSlices(u8, &exp, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[5] != null);
+    for (0..10) |_| {
+        var va: [16]u8 = undefined;
+        var vb: [16]u8 = undefined;
+        for (0..16) |i| {
+            va[i] = 0xFF;
+            vb[i] = if (i % 2 == 0) 0xFF else 0x0F;
+        }
+        const r = try callFunc(a, inst, 6, &.{ WVal.v128v(va), WVal.v128v(vb) });
+        var exp: [16]u8 = undefined;
+        for (0..16) |i| exp[i] = if (i % 2 == 0) 0x00 else 0xF0;
+        try std.testing.expectEqualSlices(u8, &exp, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[6] != null);
+    for (0..10) |_| {
+        var va: [16]u8 = undefined;
+        for (0..16) |i| va[i] = @intCast(i + 1);
+        const r = try callFunc(a, inst, 7, &.{ WVal.v128v(va), WVal.i32v(9) });
+        var exp: [16]u8 = undefined;
+        for (0..16) |i| exp[i] = @intCast((@as(u32, @intCast(i + 1)) << 1) & 0xFF);
+        try std.testing.expectEqualSlices(u8, &exp, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[7] != null);
+    for (0..10) |_| {
+        const va = [_]u8{ 0x80, 0x7F, 0xFF, 0x40, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const r = try callFunc(a, inst, 8, &.{ WVal.v128v(va), WVal.i32v(9) });
+        try std.testing.expectEqualSlices(u8, &[_]u8{ 0xC0, 0x3F, 0xFF, 0x20, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[8] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 9, &.{ WVal.v128v(tI32Lanes(.{ @bitCast(@as(u32, 0x80000000)), -1, 0x1000, 7 })), WVal.i32v(36) });
+        try std.testing.expectEqualSlices(u8, &tI32Lanes(.{ 0x08000000, 0x0FFFFFFF, 0x100, 0 }), &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[9] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 10, &.{ WVal.v128v(tI64Lanes(.{ -16, 100 })), WVal.i32v(65) });
+        try std.testing.expectEqualSlices(u8, &tI64Lanes(.{ -8, 50 }), &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[10] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 11, &.{ WVal.v128v(tI64Lanes(.{ 5, -3 })), WVal.v128v(tI64Lanes(.{ 7, 3 })) });
+        try std.testing.expectEqualSlices(u8, &tI64Lanes(.{ 12, 0 }), &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[11] != null);
+    for (0..10) |_| {
+        const va = [_]u8{ 0x80, 0xFF, 0x7F, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const r = try callFunc(a, inst, 12, &.{WVal.v128v(va)});
+        try std.testing.expectEqualSlices(u8, &tI16Lanes(.{ -128, -1, 127, 1, 0, 0, 0, 0 }), &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[12] != null);
+    for (0..10) |_| {
+        var va: [16]u8 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        va[8] = 0x80;
+        va[9] = 0xFF;
+        va[10] = 0x01;
+        const r = try callFunc(a, inst, 13, &.{WVal.v128v(va)});
+        try std.testing.expectEqualSlices(u8, &tI16Lanes(.{ 128, 255, 1, 0, 0, 0, 0, 0 }), &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[13] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 14, &.{ WVal.v128v(tI16Lanes(.{ 200, -200, 100, 0, -1, 1, 0, 0 })), WVal.v128v(tI32Lanes(.{ 0, 0, 0, 0 })) });
+        try std.testing.expectEqualSlices(u8, &[_]u8{ 127, 0x80, 100, 0, 0xFF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &r[0].v);
+    }
+    try std.testing.expect(inst.jit_fns[14] != null);
+    for (0..10) |_| {
+        const r1 = try callFunc(a, inst, 15, &.{WVal.v128v(tI16Lanes(.{ 5, 5, 5, 5, 5, 5, 5, 5 }))});
+        try std.testing.expectEqual(@as(i32, 1), r1[0].toI32());
+        const r0 = try callFunc(a, inst, 15, &.{WVal.v128v(tI16Lanes(.{ 5, 5, 0, 5, 5, 5, 5, 5 }))});
+        try std.testing.expectEqual(@as(i32, 0), r0[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[15] != null);
 }
