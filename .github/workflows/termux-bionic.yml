@@ -10,7 +10,7 @@ jobs:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y git curl xz-utils
+          pkg install -y git curl xz-utils python
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -28,6 +28,19 @@ jobs:
           ls "$W/repo"
       - name: Build Native Bionic Binary
         run: |
-          cd /data/data/com.termux/files/usr/work/repo
-          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
-          zig-out/bin/sleepycat eval "40+2"
+          W=/data/data/com.termux/files/usr/work
+          cd "$W/repo"
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast >"$W/build.log" 2>&1 || true
+          python3 - "$W/build.log" <<'PYEOF'
+          import json, os, sys, urllib.request
+          log = open(sys.argv[1], encoding="utf-8", errors="replace").read()[-6000:]
+          payload = json.dumps({"title": f"termux-build-log run {os.environ.get('GITHUB_RUN_ID','?')}", "body": "```\n" + log + "\n```"}).encode()
+          req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues", data=payload, headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"}, method="POST")
+          try:
+              with urllib.request.urlopen(req) as r:
+                  print("issue created", r.status)
+          except Exception as e:
+              print("issue create failed", e)
+          PYEOF
+          cat "$W/build.log"
+          exit 1
