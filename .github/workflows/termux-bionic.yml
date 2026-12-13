@@ -20,9 +20,10 @@ jobs:
           ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
-          mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
+          mkdir -p /system/bin /usr/local/bin /usr/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
+          cp /data/data/com.termux/files/usr/bin/getprop /usr/bin/getprop 2>/dev/null || true
           zig version
       - name: Unduh sumber
         run: |
@@ -34,8 +35,10 @@ jobs:
       - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          which getprop
-          getprop ro.build.version.sdk
-          ls -l /system/bin/getprop /data/data/com.termux/files/usr/bin/getprop 2>&1
+          command -v getprop || echo NOGETPROP_ON_PATH
+          getprop ro.build.version.sdk || echo GETPROP_RUN_FAIL
+          ls -l /system/bin/getprop /usr/bin/getprop /data/data/com.termux/files/usr/bin/getprop 2>&1 || true
+          head -2 /data/data/com.termux/files/usr/bin/getprop || true
+          ls -l /data/data/com.termux/files/usr/bin/sh || true
           zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
