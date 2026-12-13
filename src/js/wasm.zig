@@ -6080,6 +6080,7 @@ const A64Gen = struct {
     trap_oob: usize = 0,
     trap_div0: usize = 0,
     trap_ovf: usize = 0,
+    trap_conv: usize = 0,
     epilogue: usize = 0,
     max_nargs: usize = 0,
     max_nres: usize = 0,
@@ -6346,6 +6347,231 @@ const A64Gen = struct {
             }
         }
     }
+    fn pushManualA(self: *A64Gen, reg: u32) Error!void {
+        try self.storeSlot(reg, 0);
+        try self.addImm(22, 22, 1);
+        self.cur_h += 1;
+        if (self.cur_h > self.max_h) self.max_h = self.cur_h;
+    }
+    fn fmovToS0(self: *A64Gen, rn: u32) Error!void {
+        try self.e32(0x1E270000 | (rn << 5) | 0);
+    }
+    fn fmovToD0(self: *A64Gen, rn: u32) Error!void {
+        try self.e32(0x9E670000 | (rn << 5) | 0);
+    }
+    fn fmovFromS0(self: *A64Gen, rd: u32) Error!void {
+        try self.e32(0x1E260000 | rd);
+    }
+    fn fmovFromD0(self: *A64Gen, rd: u32) Error!void {
+        try self.e32(0x9E660000 | rd);
+    }
+    fn floatBinopA(self: *A64Gen, is64d: bool, kind: enum { add, sub, mul, div }) Error!void {
+        try self.popTo(24);
+        try self.popTo(23);
+        if (is64d) {
+            try self.fmovToD0(23);
+            try self.e32(0x9E670000 | (24 << 5) | 1);
+        } else {
+            try self.fmovToS0(23);
+            try self.e32(0x1E270000 | (24 << 5) | 1);
+        }
+        const base: u32 = switch (kind) {
+            .add => if (is64d) @as(u32, 0x1E602800) else @as(u32, 0x1E202800),
+            .sub => if (is64d) @as(u32, 0x1E603800) else @as(u32, 0x1E203800),
+            .mul => if (is64d) @as(u32, 0x1E600800) else @as(u32, 0x1E200800),
+            .div => if (is64d) @as(u32, 0x1E601800) else @as(u32, 0x1E201800),
+        };
+        try self.e32(base | (1 << 16));
+        if (is64d) {
+            try self.fmovFromD0(23);
+        } else {
+            try self.fmovFromS0(23);
+        }
+        try self.pushFrom(23);
+    }
+    fn floatMinMaxA(self: *A64Gen, is64d: bool, is_min: bool) Error!void {
+        try self.popTo(24);
+        try self.popTo(23);
+        if (is64d) {
+            try self.fmovToD0(23);
+            try self.e32(0x9E670000 | (24 << 5) | 1);
+        } else {
+            try self.fmovToS0(23);
+            try self.e32(0x1E270000 | (24 << 5) | 1);
+        }
+        try self.e32((if (is64d) @as(u32, 0x1E602000) else @as(u32, 0x1E202000)) | (1 << 16));
+        const nanL = try self.newLabel();
+        const normL = try self.newLabel();
+        const endL = try self.newLabel();
+        try self.bcondLabel(6, nanL);
+        try self.bcondLabel(1, normL);
+        if (is64d) {
+            try self.fmovFromD0(23);
+            try self.e32(0x9E660000 | (1 << 5) | 24);
+        } else {
+            try self.fmovFromS0(23);
+            try self.e32(0x1E260000 | (1 << 5) | 24);
+        }
+        try self.e32((if (is_min) @as(u32, 0xAA000000) else @as(u32, 0x8A000000)) | (24 << 16) | (23 << 5) | 23);
+        try self.jmpLabel(endL);
+        try self.bind(normL);
+        try self.e32((if (is64d) (if (is_min) @as(u32, 0x1E605800) else @as(u32, 0x1E604800)) else (if (is_min) @as(u32, 0x1E205800) else @as(u32, 0x1E204800))) | (1 << 16));
+        if (is64d) {
+            try self.fmovFromD0(23);
+        } else {
+            try self.fmovFromS0(23);
+        }
+        try self.jmpLabel(endL);
+        try self.bind(nanL);
+        try self.movImm64(23, if (is64d) 0x7FF8000000000000 else 0x7FC00000);
+        try self.bind(endL);
+        try self.pushManualA(23);
+    }
+    fn floatCmpA(self: *A64Gen, is64d: bool, idx: u32) Error!void {
+        try self.popTo(24);
+        try self.popTo(23);
+        if (is64d) {
+            try self.fmovToD0(23);
+            try self.e32(0x9E670000 | (24 << 5) | 1);
+        } else {
+            try self.fmovToS0(23);
+            try self.e32(0x1E270000 | (24 << 5) | 1);
+        }
+        try self.e32((if (is64d) @as(u32, 0x1E602000) else @as(u32, 0x1E202000)) | (1 << 16));
+        const nanL = try self.newLabel();
+        const endL = try self.newLabel();
+        try self.bcondLabel(6, nanL);
+        const invs = [_]u32{ 1, 0, 10, 9, 12, 11 };
+        try self.e32(0x9A800400 | (31 << 16) | (invs[idx] << 12) | (31 << 5) | 23);
+        try self.jmpLabel(endL);
+        try self.bind(nanL);
+        try self.movImm64(23, if (idx == 1) 1 else 0);
+        try self.bind(endL);
+        try self.pushManualA(23);
+    }
+    fn floatUnaryA(self: *A64Gen, is64d: bool, kind: enum { abs, neg, sqrt, ceil, floor, trunc, nearest }) Error!void {
+        if (kind == .abs or kind == .neg) {
+            try self.popTo(23);
+            if (is64d) {
+                try self.movImm64(24, if (kind == .abs) 0x7FFFFFFFFFFFFFFF else 0x8000000000000000);
+                try self.e32((if (kind == .abs) @as(u32, 0x8A000000) else @as(u32, 0xCA000000)) | (24 << 16) | (23 << 5) | 23);
+            } else {
+                try self.movImm32(24, if (kind == .abs) 0x7FFFFFFF else 0x80000000);
+                try self.e32((if (kind == .abs) @as(u32, 0x0A000000) else @as(u32, 0x4A000000)) | (24 << 16) | (23 << 5) | 23);
+            }
+            try self.pushFrom(23);
+            return;
+        }
+        try self.popTo(23);
+        if (is64d) {
+            try self.fmovToD0(23);
+        } else {
+            try self.fmovToS0(23);
+        }
+        const op9: u32 = switch (kind) {
+            .sqrt => 28,
+            .ceil => 76,
+            .floor => 84,
+            .trunc => 92,
+            .nearest => 68,
+            else => 0,
+        };
+        try self.e32((if (is64d) @as(u32, 0x1E600000) else @as(u32, 0x1E200000)) | (op9 << 12));
+        if (is64d) {
+            try self.fmovFromD0(23);
+        } else {
+            try self.fmovFromS0(23);
+        }
+        try self.pushFrom(23);
+    }
+    fn floatCopysignA(self: *A64Gen, is64d: bool) Error!void {
+        try self.popTo(24);
+        try self.popTo(23);
+        if (is64d) {
+            try self.movImm64(27, 0x7FFFFFFFFFFFFFFF);
+            try self.e32(0x8A000000 | (27 << 16) | (23 << 5) | 23);
+            try self.movImm64(27, 0x8000000000000000);
+            try self.e32(0x8A000000 | (27 << 16) | (24 << 5) | 24);
+        } else {
+            try self.movImm32(27, 0x7FFFFFFF);
+            try self.e32(0x0A000000 | (27 << 16) | (23 << 5) | 23);
+            try self.movImm32(27, 0x80000000);
+            try self.e32(0x0A000000 | (27 << 16) | (24 << 5) | 24);
+        }
+        try self.e32((if (is64d) @as(u32, 0xAA000000) else @as(u32, 0x2A000000)) | (24 << 16) | (23 << 5) | 23);
+        try self.pushFrom(23);
+    }
+    fn floatTruncA(self: *A64Gen, src64: bool, dst64: bool, unsigned: bool) Error!void {
+        try self.popTo(23);
+        if (src64) {
+            try self.fmovToD0(23);
+        } else {
+            try self.fmovToS0(23);
+            try self.e32(0x1E20C000);
+        }
+        const lo: f64 = if (!dst64 and !unsigned) -2147483649.0 else if (!unsigned) -9223372036854775809.0 else -1.0;
+        const hi: f64 = if (!dst64 and !unsigned) 2147483648.0 else if (!dst64) 4294967296.0 else if (!unsigned) 9223372036854775808.0 else 18446744073709551616.0;
+        const ok1 = try self.newLabel();
+        const ok2 = try self.newLabel();
+        try self.movImm64(24, @bitCast(lo));
+        try self.e32(0x9E670000 | (24 << 5) | 1);
+        try self.e32(0x1E602000 | (1 << 16));
+        try self.bcondLabel(8, ok1);
+        try self.jmpLabel(self.trap_conv);
+        try self.bind(ok1);
+        try self.movImm64(24, @bitCast(hi));
+        try self.e32(0x9E670000 | (24 << 5) | 1);
+        try self.e32(0x1E602000 | (1 << 16));
+        try self.bcondLabel(3, ok2);
+        try self.jmpLabel(self.trap_conv);
+        try self.bind(ok2);
+        if (!unsigned) {
+            try self.e32((if (dst64) @as(u32, 0x9E780000) else @as(u32, 0x1E780000)) | 23);
+        } else if (!dst64) {
+            try self.e32(0x9E790000 | 23);
+        } else {
+            const small = try self.newLabel();
+            const done = try self.newLabel();
+            try self.movImm64(24, @bitCast(@as(f64, 9223372036854775808.0)));
+            try self.e32(0x9E670000 | (24 << 5) | 1);
+            try self.e32(0x1E602000 | (1 << 16));
+            try self.bcondLabel(3, small);
+            try self.e32(0x1E603800 | (1 << 16));
+            try self.e32(0x9E790000 | 23);
+            try self.movImm64(24, 0x8000000000000000);
+            try self.e32(0xAA000000 | (24 << 16) | (23 << 5) | 23);
+            try self.jmpLabel(done);
+            try self.bind(small);
+            try self.e32(0x9E790000 | 23);
+            try self.bind(done);
+        }
+        try self.pushFrom(23);
+    }
+    fn intToFloatA(self: *A64Gen, src64: bool, unsigned: bool, dst64: bool) Error!void {
+        try self.popTo(23);
+        if (unsigned and src64) {
+            const bigL = try self.newLabel();
+            const doneL = try self.newLabel();
+            try self.cmpImm(23, 0);
+            try self.bcondLabel(4, bigL);
+            try self.e32((if (dst64) @as(u32, 0x9E620000) else @as(u32, 0x9E220000)) | (23 << 5) | 0);
+            try self.jmpLabel(doneL);
+            try self.bind(bigL);
+            try self.e32(0xD3400000 | (1 << 16) | (63 << 10) | (23 << 5) | 23);
+            try self.e32((if (dst64) @as(u32, 0x9E620000) else @as(u32, 0x9E220000)) | (23 << 5) | 0);
+            try self.e32((if (dst64) @as(u32, 0x1E602800) else @as(u32, 0x1E202800)) | (0 << 16) | (0 << 5) | 0);
+            try self.bind(doneL);
+        } else {
+            const base: u32 = if (!unsigned) (if (dst64) (if (src64) @as(u32, 0x9E620000) else @as(u32, 0x1E620000)) else (if (src64) @as(u32, 0x9E220000) else @as(u32, 0x1E220000))) else (if (dst64) (if (src64) @as(u32, 0x9E630000) else @as(u32, 0x1E630000)) else (if (src64) @as(u32, 0x9E230000) else @as(u32, 0x1E230000)));
+            try self.e32(base | (23 << 5) | 0);
+        }
+        if (dst64) {
+            try self.fmovFromD0(23);
+        } else {
+            try self.fmovFromS0(23);
+        }
+        try self.pushFrom(23);
+    }
     fn walkSeq(self: *A64Gen, seq: []const Instr) Error!void {
         for (seq) |ins| {
             if (self.failed) return;
@@ -6586,6 +6812,95 @@ const A64Gen = struct {
                 };
                 try self.emitCallA64(null, ci.type_idx, ft.params.len, ft.results.len, true);
             },
+            0x2A => try self.genLoadA(ins, 4, false),
+            0x2B => try self.genLoadA(ins, 8, false),
+            0x38 => try self.genStoreA(ins, 4),
+            0x39 => try self.genStoreA(ins, 8),
+            0x43 => {
+                try self.movImm32(23, @bitCast(@as(u32, @bitCast(ins.imm.f32v))));
+                try self.pushFrom(23);
+            },
+            0x44 => {
+                try self.movImm64(23, @bitCast(ins.imm.f64v));
+                try self.pushFrom(23);
+            },
+            0x5B...0x60 => try self.floatCmpA(false, ins.op - 0x5B),
+            0x61...0x66 => try self.floatCmpA(true, ins.op - 0x61),
+            0x8B => try self.floatUnaryA(false, .abs),
+            0x8C => try self.floatUnaryA(false, .neg),
+            0x8D => try self.floatUnaryA(false, .ceil),
+            0x8E => try self.floatUnaryA(false, .floor),
+            0x8F => try self.floatUnaryA(false, .trunc),
+            0x90 => try self.floatUnaryA(false, .nearest),
+            0x91 => try self.floatUnaryA(false, .sqrt),
+            0x92 => try self.floatBinopA(false, .add),
+            0x93 => try self.floatBinopA(false, .sub),
+            0x94 => try self.floatBinopA(false, .mul),
+            0x95 => try self.floatBinopA(false, .div),
+            0x96 => try self.floatMinMaxA(false, true),
+            0x97 => try self.floatMinMaxA(false, false),
+            0x98 => try self.floatCopysignA(false),
+            0x99 => try self.floatUnaryA(true, .abs),
+            0x9A => try self.floatUnaryA(true, .neg),
+            0x9B => try self.floatUnaryA(true, .ceil),
+            0x9C => try self.floatUnaryA(true, .floor),
+            0x9D => try self.floatUnaryA(true, .trunc),
+            0x9E => try self.floatUnaryA(true, .nearest),
+            0x9F => try self.floatUnaryA(true, .sqrt),
+            0xA0 => try self.floatBinopA(true, .add),
+            0xA1 => try self.floatBinopA(true, .sub),
+            0xA2 => try self.floatBinopA(true, .mul),
+            0xA3 => try self.floatBinopA(true, .div),
+            0xA4 => try self.floatMinMaxA(true, true),
+            0xA5 => try self.floatMinMaxA(true, false),
+            0xA6 => try self.floatCopysignA(true),
+            0xA8 => try self.floatTruncA(false, false, false),
+            0xA9 => try self.floatTruncA(false, false, true),
+            0xAA => try self.floatTruncA(true, false, false),
+            0xAB => try self.floatTruncA(true, false, true),
+            0xAE => try self.floatTruncA(false, true, false),
+            0xAF => try self.floatTruncA(false, true, true),
+            0xB0 => try self.floatTruncA(true, true, false),
+            0xB1 => try self.floatTruncA(true, true, true),
+            0xB2 => try self.intToFloatA(false, false, false),
+            0xB3 => try self.intToFloatA(false, true, false),
+            0xB4 => try self.intToFloatA(true, false, false),
+            0xB5 => try self.intToFloatA(true, true, false),
+            0xB6 => {
+                try self.popTo(23);
+                try self.fmovToD0(23);
+                try self.e32(0x1E604000);
+                try self.fmovFromS0(23);
+                try self.pushFrom(23);
+            },
+            0xB7 => try self.intToFloatA(false, false, true),
+            0xB8 => try self.intToFloatA(false, true, true),
+            0xB9 => try self.intToFloatA(true, false, true),
+            0xBA => try self.intToFloatA(true, true, true),
+            0xBB => {
+                try self.popTo(23);
+                try self.fmovToS0(23);
+                try self.e32(0x1E20C000);
+                try self.fmovFromD0(23);
+                try self.pushFrom(23);
+            },
+            0xBC => {
+                try self.popTo(23);
+                try self.e32(0x2A000000 | (23 << 16) | (31 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xBD => {
+                try self.popTo(23);
+                try self.pushFrom(23);
+            },
+            0xBE => {
+                try self.popTo(23);
+                try self.pushFrom(23);
+            },
+            0xBF => {
+                try self.popTo(23);
+                try self.pushFrom(23);
+            },
             else => self.failed = true,
         }
     }
@@ -6679,18 +6994,19 @@ const A64Gen = struct {
 const JitCompiledA64 = struct { bytes: []u8, max_h: usize, callbuf: usize };
 fn compileA64Inner(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc) !?JitCompiledA64 {
     for (w.ty.params) |t| {
-        if (t != .i32 and t != .i64) return null;
+        if (t != .i32 and t != .i64 and t != .f32 and t != .f64) return null;
     }
     for (w.ty.results) |t| {
-        if (t != .i32 and t != .i64) return null;
+        if (t != .i32 and t != .i64 and t != .f32 and t != .f64) return null;
     }
     for (w.locals) |t| {
-        if (t != .i32 and t != .i64) return null;
+        if (t != .i32 and t != .i64 and t != .f32 and t != .f64) return null;
     }
     var g = A64Gen{ .alloc = alloc, .inst = inst };
     g.trap_oob = try g.newLabel();
     g.trap_div0 = try g.newLabel();
     g.trap_ovf = try g.newLabel();
+    g.trap_conv = try g.newLabel();
     g.epilogue = try g.newLabel();
     try g.emitPrologue();
     try g.walkSeq(w.body);
@@ -6704,6 +7020,9 @@ fn compileA64Inner(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc) !?Jit
     try g.jmpLabel(g.epilogue);
     try g.bind(g.trap_ovf);
     try g.e32(0xD2800000 | (3 << 5) | 0);
+    try g.jmpLabel(g.epilogue);
+    try g.bind(g.trap_conv);
+    try g.e32(0xD2800000 | (4 << 5) | 0);
     try g.jmpLabel(g.epilogue);
     try g.bind(g.epilogue);
     try g.emitEpilogue();
@@ -8070,4 +8389,84 @@ test "wasm jit aarch64 numeric" {
         try std.testing.expectEqual(@as(i32, 5060), r[0].toI32());
     }
     try std.testing.expect(inst.jit_fns[2] != null);
+}
+test "wasm jit aarch64 float" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        7,
+        0x60, 1, 0x7C, 1, 0x7C,
+        0x60, 2, 0x7C, 0x7C, 1, 0x7C,
+        0x60, 2, 0x7D, 0x7D, 1, 0x7D,
+        0x60, 2, 0x7C, 0x7C, 1, 0x7F,
+        0x60, 1, 0x7D, 1, 0x7D,
+        0x60, 1, 0x7C, 1, 0x7F,
+        0x60, 1, 0x7F, 1, 0x7C,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 7, 1, 2, 0, 3, 4, 5, 6 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 7);
+    const bodies = [_][]const u8{
+        &.{ 0, 0x20, 0, 0x20, 0, 0xA2, 0x20, 1, 0xA0, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0x96, 0x0B },
+        &.{ 0, 0x20, 0, 0x9F, 0x9B, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0x63, 0x0B },
+        &.{ 0, 0x20, 0, 0x8B, 0x43, 0x00, 0x00, 0x20, 0xC0, 0x98, 0x0B },
+        &.{ 0, 0x20, 0, 0xAA, 0x0B },
+        &.{ 0, 0x20, 0, 0xB7, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40, 0xA2, 0x0B },
+    };
+    for (bodies) |bd| try tCodeFunc(&code, a, bd);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 0, &.{ WVal.f64v(3), WVal.f64v(2) });
+        try std.testing.expectEqual(@as(f64, 11), r[0].f);
+    }
+    try std.testing.expect(inst.jit_fns[0] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 1, &.{ WVal.f32v(1.5), WVal.f32v(2.5) });
+        try std.testing.expectEqual(@as(f32, 1.5), r[0].toF32());
+    }
+    try std.testing.expect(inst.jit_fns[1] != null);
+    const mz = try callFunc(a, inst, 1, &.{ WVal.f32v(-@as(f32, 0)), WVal.f32v(0) });
+    try std.testing.expect(mz[0].toF32() == 0 and std.math.signbit(mz[0].toF32()));
+    const mn = try callFunc(a, inst, 1, &.{ WVal.f32v(std.math.nan(f32)), WVal.f32v(1) });
+    try std.testing.expect(std.math.isNan(mn[0].toF32()));
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 2, &.{WVal.f64v(2.25)});
+        try std.testing.expectEqual(@as(f64, 2), r[0].f);
+    }
+    try std.testing.expect(inst.jit_fns[2] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 3, &.{ WVal.f64v(1), WVal.f64v(2) });
+        try std.testing.expectEqual(@as(i32, 1), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[3] != null);
+    const cnan = try callFunc(a, inst, 3, &.{ WVal.f64v(std.math.nan(f64)), WVal.f64v(1) });
+    try std.testing.expectEqual(@as(i32, 0), cnan[0].toI32());
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 4, &.{WVal.f32v(-3.5)});
+        try std.testing.expectEqual(@as(f32, -3.5), r[0].toF32());
+    }
+    try std.testing.expect(inst.jit_fns[4] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 5, &.{WVal.f64v(3.7)});
+        try std.testing.expectEqual(@as(i32, 3), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[5] != null);
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 5, &.{WVal.f64v(1e10)}));
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 5, &.{WVal.f64v(std.math.nan(f64))}));
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 6, &.{WVal.i32v(4)});
+        try std.testing.expectEqual(@as(f64, 10), r[0].f);
+    }
+    try std.testing.expect(inst.jit_fns[6] != null);
 }
