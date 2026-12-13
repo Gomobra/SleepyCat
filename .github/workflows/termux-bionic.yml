@@ -9,9 +9,12 @@ jobs:
     steps:
       - name: Build Native Bionic Binary
         run: |
+          set -x
           pkg update -y
-          pkg install -y git zig
-          git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" /tmp/repo
+          pkg install -y git zig curl
+          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o /tmp/src.tar.gz
+          mkdir -p /tmp/repo
+          tar -xzf /tmp/src.tar.gz -C /tmp/repo --strip-components=1
           cd /tmp/repo
           zig version
           zig build -Doptimize=ReleaseFast
