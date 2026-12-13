@@ -13,16 +13,19 @@ jobs:
           pkg install -y git zig curl
       - name: Unduh sumber
         run: |
-          id
-          echo HOME=$HOME
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W/repo"
           curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
           ls "$W/repo"
+      - name: Cek direktori
+        run: |
+          cd /data/data/com.termux/files/usr/work/repo
+          pwd
+          ls
+          zig version
       - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          zig version
           zig build -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
