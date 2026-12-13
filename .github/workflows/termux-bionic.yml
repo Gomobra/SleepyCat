@@ -7,19 +7,12 @@ jobs:
       image: termux/termux-docker:aarch64
       options: --user 1000:1000
     steps:
-      - name: Install alat
+      - name: Build Native Bionic Binary
         run: |
           pkg update -y
           pkg install -y git zig
-      - name: Checkout
-        run: |
-          pwd
-          ls -la
-          git --version
           git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" /tmp/repo
-      - name: Build Native Bionic Binary
-        working-directory: /tmp/repo
-        run: |
+          cd /tmp/repo
           zig version
           zig build -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
