@@ -10,7 +10,7 @@ jobs:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y curl xz-utils
+          pkg install -y curl xz-utils ndk-sysroot
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -31,5 +31,5 @@ jobs:
       - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
+          zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
