@@ -12,9 +12,13 @@ jobs:
           pkg update -y
           pkg install -y git zig
       - name: Checkout
-        run: git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" repo
+        run: |
+          pwd
+          ls -la
+          git --version
+          git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" /tmp/repo
       - name: Build Native Bionic Binary
-        working-directory: repo
+        working-directory: /tmp/repo
         run: |
           zig version
           zig build -Doptimize=ReleaseFast
