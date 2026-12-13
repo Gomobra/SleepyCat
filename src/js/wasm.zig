@@ -101,6 +101,7 @@ pub const Memory = struct {
     data: []u8,
     max_pages: ?u32,
     shared: bool = false,
+    waiters: std.atomic.Value(u32) = .init(0),
     pub fn pages(self: *Memory) u32 {
         return @intCast(self.data.len / 65536);
     }
@@ -1824,26 +1825,104 @@ fn atomicBytes(f: *Frame, ma: MemArg, addr: u64, size: usize) Error![]u8 {
     if ((addr + ma.offset) % size != 0) return trap(f.inst, "unaligned atomic operation");
     return loadBytes(f, ma, addr, size);
 }
+fn nowMonoNs() i64 {
+    if (comptime builtin.os.tag == .windows) return @intCast(std.time.nanoTimestamp());
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0) return 0;
+    const sec = if (comptime @hasField(@TypeOf(ts), "tv_sec")) ts.tv_sec else ts.sec;
+    const nsec = if (comptime @hasField(@TypeOf(ts), "tv_nsec")) ts.tv_nsec else ts.nsec;
+    return @as(i64, sec) * 1_000_000_000 + @as(i64, nsec);
+}
+fn atomicLoadWord(p32: *u32, is64: bool) u64 {
+    if (is64) {
+        const p64: *u64 = @alignCast(@ptrCast(p32));
+        return @atomicLoad(u64, p64, .seq_cst);
+    }
+    return @atomicLoad(u32, p32, .seq_cst);
+}
+extern "kernel32" fn WakeByAddressSingle(address: *const anyopaque) callconv(.winapi) void;
+extern "kernel32" fn WakeByAddressAll(address: *const anyopaque) callconv(.winapi) void;
+extern "kernel32" fn WaitOnAddress(address: *const anyopaque, compare_address: *const anyopaque, address_size: usize, dw_milliseconds: u32) callconv(.winapi) i32;
+fn atomicNotifyAt(mem: *Memory, p32: *u32, count: i32) i32 {
+    if (count == 0) return 0;
+    if (builtin.os.tag == .linux) {
+        const val: u32 = if (count < 0) std.math.maxInt(u32) else @intCast(count);
+        const r = std.os.linux.futex(p32, .{ .cmd = .WAKE, .private = true }, val, .{ .timeout = null }, null, 0);
+        const sr: isize = @bitCast(r);
+        if (sr <= 0) return 0;
+        return @intCast(@min(@as(u64, @intCast(sr)), @as(u64, std.math.maxInt(i32))));
+    } else if (builtin.os.tag == .windows) {
+        const n = mem.waiters.load(.seq_cst);
+        if (count < 0) {
+            WakeByAddressAll(p32);
+            return @intCast(n);
+        }
+        var i: i32 = 0;
+        while (i < count) : (i += 1) WakeByAddressSingle(p32);
+        return @intCast(@min(@as(u32, @intCast(count)), n));
+    }
+    return 0;
+}
+fn atomicWait(f: *Frame, instr: Instr, addr: u64, expected: u64, timeout_ns: i64, is64: bool) Error!i32 {
+    const ma = instr.imm.memarg;
+    const mem = try memAt(f, ma.mem_idx);
+    if (!mem.shared) return trap(f.inst, "atomic wait on unshared memory");
+    const sz: usize = if (is64) 8 else 4;
+    const bs = try atomicBytes(f, ma, addr, sz);
+    const p32: *u32 = @alignCast(@ptrCast(bs.ptr));
+    if (atomicLoadWord(p32, is64) != expected) return 2;
+    if (timeout_ns == 0) return 1;
+    const deadline: i64 = if (timeout_ns < 0) std.math.maxInt(i64) else nowMonoNs() +% timeout_ns;
+    var exp32v: u32 = @truncate(expected);
+    var exp64v: u64 = expected;
+    _ = mem.waiters.fetchAdd(1, .seq_cst);
+    defer _ = mem.waiters.fetchSub(1, .seq_cst);
+    while (true) {
+        const now = nowMonoNs();
+        if (now >= deadline) return 1;
+        const remaining: u64 = @intCast(deadline - now);
+        if (builtin.os.tag == .linux) {
+            const ts = std.os.linux.timespec{ .sec = @intCast(remaining / 1_000_000_000), .nsec = @intCast(remaining % 1_000_000_000) };
+            const r = std.os.linux.futex(p32, .{ .cmd = .WAIT, .private = true }, exp32v, .{ .timeout = &ts }, null, 0);
+            const sr: isize = @bitCast(r);
+            if (sr == 0) return 0;
+            const eno: isize = -sr;
+            if (eno == @intFromEnum(std.posix.E.INTR)) continue;
+            if (eno == @intFromEnum(std.posix.E.TIMEDOUT)) return 1;
+            if (atomicLoadWord(p32, is64) != expected) return 0;
+            continue;
+        } else if (builtin.os.tag == .windows) {
+            const ms: u32 = if (deadline == std.math.maxInt(i64)) 0xFFFFFFFF else @intCast(@min((remaining + 999_999) / 1_000_000, @as(u64, 0xFFFFFFFE)));
+            const pcmp: *const anyopaque = if (is64) @ptrCast(&exp64v) else @ptrCast(&exp32v);
+            if (WaitOnAddress(p32, pcmp, sz, ms) != 0) return 0;
+            if (atomicLoadWord(p32, is64) != expected) return 0;
+            continue;
+        } else {
+            std.Thread.sleep(@min(remaining, 1_000_000));
+            if (atomicLoadWord(p32, is64) != expected) return 0;
+        }
+    }
+}
 fn execAtomic(f: *Frame, instr: Instr) Error!void {
     const inst = f.inst;
     const sub: u32 = instr.op - 0x300;
     switch (sub) {
         3 => return,
         0 => {
-            _ = try popI32(f);
+            const count = try popI32(f);
             const addr = try popAddr(f);
-            _ = try atomicBytes(f, instr.imm.memarg, addr, 4);
-            try push(f, WVal.i32v(0));
+            const mem = try memAt(f, instr.imm.memarg.mem_idx);
+            if (!mem.shared) return trap(inst, "atomic notify on unshared memory");
+            const bs = try atomicBytes(f, instr.imm.memarg, addr, 4);
+            const p32: *u32 = @alignCast(@ptrCast(bs.ptr));
+            try push(f, WVal.i32v(atomicNotifyAt(mem, p32, count)));
         },
         1, 2 => {
-            _ = try popI64(f);
+            const timeout_ns = try popI64(f);
             const expected = try pop(f);
             const addr = try popAddr(f);
-            const sz: usize = if (sub == 1) 4 else 8;
-            const bs = try atomicBytes(f, instr.imm.memarg, addr, sz);
-            const cur = memReadU(bs);
             const exp: u64 = if (sub == 1) expected.toU32() else expected.toU64();
-            try push(f, WVal.i32v(if (cur == exp) 1 else 2));
+            try push(f, WVal.i32v(try atomicWait(f, instr, addr, exp, timeout_ns, sub == 2)));
         },
         0x10...0x16 => {
             const sz: usize = switch (sub) {
@@ -8756,6 +8835,49 @@ test "wasm threads atomics" {
     var bad = try tModule(a);
     try tSection(a, &bad, 5, &.{ 1, 2, 1 });
     try std.testing.expectError(error.InvalidWasm, parseModule(a, bad.items));
+}
+test "wasm atomic wait blocks until notify" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        2,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 0, 1, 0x7F,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 2, 0, 1 });
+    try tSection(a, &bytes, 5, &.{ 1, 3, 1, 1 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 2);
+    try tCodeFunc(&code, a, &.{ 0, 0x20, 0, 0x41, 0, 0x42, 0x7F, 0xFE, 0x01, 0, 0, 0x0B });
+    try tCodeFunc(&code, a, &.{ 0, 0x41, 0, 0x41, 1, 0xFE, 0x00, 0, 0, 0x0B });
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    const mem = inst.memories[0];
+    const Ctx = struct {
+        mem: *Memory,
+        woken: i32 = -1,
+        fn run(self: *@This()) void {
+            std.Thread.sleep(30_000_000);
+            const p32: *u32 = @alignCast(@ptrCast(self.mem.data.ptr));
+            @atomicStore(u32, p32, 1, .seq_cst);
+            self.woken = atomicNotifyAt(self.mem, p32, 1);
+        }
+    };
+    var ctx = Ctx{ .mem = mem };
+    const th = try std.Thread.spawn(.{ .allocator = a }, Ctx.run, .{&ctx});
+    const r = try callFunc(a, inst, 0, &.{WVal.i32v(0)});
+    th.join();
+    try std.testing.expectEqual(@as(i32, 0), r[0].toI32());
+    try std.testing.expectEqual(@as(i32, 1), ctx.woken);
+    const r2 = try callFunc(a, inst, 0, &.{WVal.i32v(0)});
+    try std.testing.expectEqual(@as(i32, 2), r2[0].toI32());
 }
 test "wasm gc struct and array" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
