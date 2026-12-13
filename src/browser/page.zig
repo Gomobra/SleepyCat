@@ -663,6 +663,131 @@ fn decodeImageBytes(page: *Page, alloc: std.mem.Allocator, src: []const u8) !ima
     return imagemod.decode(alloc, resp.body);
 }
 
+const WsMsg = struct { opcode: u8, data: []u8 };
+const WsConn = struct {
+    page: *Page,
+    obj: *js.Object,
+    origin: []const u8,
+    stream: std.Io.net.Stream,
+    tcp_reader: std.Io.net.Stream.Reader,
+    tcp_writer: std.Io.net.Stream.Writer,
+    tls: ?*tls_client.Client = null,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    queue: std.ArrayList(WsMsg) = .empty,
+    queue_lock: std.Io.Mutex = .init,
+    send_lock: std.Io.Mutex = .init,
+    thread: ?std.Thread = null,
+    thread_done: std.atomic.Value(bool) = .init(false),
+    joined: bool = false,
+    open_fired: bool = false,
+    error_pending: bool = false,
+    reader_closed: bool = false,
+    finished: bool = false,
+    close_code: u16 = 1006,
+    close_reason: []const u8 = "",
+    has_stream: bool = true,
+    frag_opcode: u8 = 0,
+    frag_data: std.ArrayList(u8) = .empty,
+};
+fn wsWriteFrame(conn: *WsConn, opcode: u8, payload: []const u8) !void {
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(conn.page.alloc);
+    try frame.append(conn.page.alloc, 0x80 | opcode);
+    if (payload.len < 126) {
+        try frame.append(conn.page.alloc, @intCast(0x80 | payload.len));
+    } else if (payload.len <= 0xFFFF) {
+        try frame.append(conn.page.alloc, 0x80 | 126);
+        try frame.append(conn.page.alloc, @intCast((payload.len >> 8) & 0xFF));
+        try frame.append(conn.page.alloc, @intCast(payload.len & 0xFF));
+    } else {
+        try frame.append(conn.page.alloc, 0x80 | 127);
+        var nb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &nb, payload.len, .big);
+        try frame.appendSlice(conn.page.alloc, &nb);
+    }
+    var mask: [4]u8 = undefined;
+    std.Io.random(conn.page.ctx.io, &mask);
+    try frame.appendSlice(conn.page.alloc, &mask);
+    const base = frame.items.len;
+    try frame.appendSlice(conn.page.alloc, payload);
+    for (payload, 0..) |b, i| frame.items[base + i] = b ^ mask[i % 4];
+    conn.send_lock.lock(conn.page.ctx.io) catch {};
+    defer conn.send_lock.unlock(conn.page.ctx.io);
+    try conn.writer.writeAll(frame.items);
+    try conn.writer.flush();
+}
+const WsFrame = struct { opcode: u8, fin: bool, data: []u8 };
+fn wsReadFrame(r: *std.Io.Reader, alloc: std.mem.Allocator) !WsFrame {
+    var h: [2]u8 = undefined;
+    try r.readSliceAll(&h);
+    var len: u64 = h[1] & 0x7F;
+    if (len == 126) {
+        var b2: [2]u8 = undefined;
+        try r.readSliceAll(&b2);
+        len = std.mem.readInt(u16, &b2, .big);
+    } else if (len == 127) {
+        var b8: [8]u8 = undefined;
+        try r.readSliceAll(&b8);
+        len = std.mem.readInt(u64, &b8, .big);
+    }
+    var mask: [4]u8 = .{ 0, 0, 0, 0 };
+    if (h[1] & 0x80 != 0) try r.readSliceAll(&mask);
+    const data = try r.readAllocAll(alloc, @intCast(len));
+    if (h[1] & 0x80 != 0) {
+        for (data, 0..) |*b, i| b.* ^= mask[i % 4];
+    }
+    return .{ .opcode = h[0] & 0x0F, .fin = h[0] & 0x80 != 0, .data = data };
+}
+fn wsReaderMain(conn: *WsConn) void {
+    defer conn.thread_done.store(true, .seq_cst);
+    const alloc = conn.page.alloc;
+    while (true) {
+        const fr = wsReadFrame(conn.reader, alloc) catch break;
+        switch (fr.opcode) {
+            8 => {
+                var code: u16 = 1005;
+                var reason: []const u8 = "";
+                if (fr.data.len >= 2) {
+                    code = std.mem.readInt(u16, fr.data[0..2], .big);
+                    reason = fr.data[2..];
+                }
+                conn.queue_lock.lock(conn.page.ctx.io) catch {};
+                conn.close_code = code;
+                conn.close_reason = reason;
+                conn.queue_lock.unlock(conn.page.ctx.io);
+                wsWriteFrame(conn, 8, fr.data) catch {};
+                break;
+            },
+            9 => wsWriteFrame(conn, 0xA, fr.data) catch {},
+            10 => {},
+            1, 2 => {
+                if (fr.fin) {
+                    conn.queue_lock.lock(conn.page.ctx.io) catch {};
+                    conn.queue.append(alloc, .{ .opcode = fr.opcode, .data = fr.data }) catch {};
+                    conn.queue_lock.unlock(conn.page.ctx.io);
+                } else {
+                    conn.frag_opcode = fr.opcode;
+                    conn.frag_data.appendSlice(alloc, fr.data) catch {};
+                }
+            },
+            0 => {
+                conn.frag_data.appendSlice(alloc, fr.data) catch {};
+                if (fr.fin) {
+                    const joined = conn.frag_data.toOwnedSlice(alloc) catch fr.data;
+                    conn.queue_lock.lock(conn.page.ctx.io) catch {};
+                    conn.queue.append(alloc, .{ .opcode = conn.frag_opcode, .data = joined }) catch {};
+                    conn.queue_lock.unlock(conn.page.ctx.io);
+                    conn.frag_opcode = 0;
+                }
+            },
+            else => {},
+        }
+    }
+    conn.queue_lock.lock(conn.page.ctx.io) catch {};
+    conn.reader_closed = true;
+    conn.queue_lock.unlock(conn.page.ctx.io);
+}
 pub const Page = struct {
     alloc: std.mem.Allocator,
     ctx: *Context,
@@ -699,6 +824,7 @@ pub const Page = struct {
     focused: ?*dom.Node = null,
     wasm_memories: std.ArrayList(*wasm.Memory) = .empty,
     wasm_tables: std.ArrayList(*wasm.Table) = .empty,
+    websockets: std.ArrayList(*WsConn) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, ctx: *Context, url: []const u8) !Page {
         return .{
@@ -819,8 +945,9 @@ pub const Page = struct {
                 return;
             }
             self.pumpWorkers();
+            self.pumpWebSockets();
             if (self.timers.items.len == 0) {
-                if (!self.hasWorkerActivity()) break;
+                if (!self.hasWorkerActivity() and !self.hasWsActivity()) break;
                 const elapsed_w = @divTrunc(js.nowNs() - start, 1_000_000);
                 if (elapsed_w >= budget_ms) break;
                 std.Io.sleep(self.ctx.io, .fromMilliseconds(5), .awake) catch {};
@@ -837,7 +964,8 @@ pub const Page = struct {
                 const wait_ns = timer.deadline_ns - now;
                 const elapsed_ms = @divTrunc(js.nowNs() - start, 1_000_000);
                 if (elapsed_ms >= budget_ms) break;
-                const sleep_ms: u64 = @intCast(@min(@divTrunc(wait_ns, 1_000_000) + 1, budget_ms - elapsed_ms));
+                var sleep_ms: u64 = @intCast(@min(@divTrunc(wait_ns, 1_000_000) + 1, budget_ms - elapsed_ms));
+                if (self.hasWsActivity()) sleep_ms = @min(sleep_ms, 5);
                 if (sleep_ms > 0) std.Io.sleep(self.ctx.io, .fromMilliseconds(@as(i64, @intCast(sleep_ms))), .awake) catch {};
                 continue;
             }
@@ -1103,6 +1231,7 @@ pub const Page = struct {
         };
     }
     pub fn loadHtml(self: *Page, html: []const u8, base_url: []const u8) !void {
+        self.stopWebSockets();
         self.url = base_url;
         self.timers.clearRetainingCapacity();
         self.deferred_scripts.clearRetainingCapacity();
@@ -1351,6 +1480,110 @@ pub const Page = struct {
             .mb = b.mb,
         };
     }
+    fn wsConnFor(self: *Page, obj: *js.Object) ?*WsConn {
+        for (self.websockets.items) |c| {
+            if (c.obj == obj) return c;
+        }
+        return null;
+    }
+    fn hasWsActivity(self: *Page) bool {
+        for (self.websockets.items) |c| {
+            if (!c.finished) return true;
+        }
+        return false;
+    }
+    fn stopWebSockets(self: *Page) void {
+        for (self.websockets.items) |c| {
+            if (c.has_stream) c.stream.shutdown(self.ctx.io, .both) catch {};
+        }
+        for (self.websockets.items) |c| {
+            if (c.thread) |th| {
+                th.join();
+                c.thread = null;
+                c.joined = true;
+            }
+        }
+        self.websockets.clearRetainingCapacity();
+    }
+    pub fn pumpWebSockets(self: *Page) void {
+        const e = self.engine orelse return;
+        self.activate();
+        var i: usize = 0;
+        while (i < self.websockets.items.len) {
+            const conn = self.websockets.items[i];
+            if (!conn.open_fired and !conn.error_pending) {
+                conn.open_fired = true;
+                conn.obj.props.put("readyState", .{ .num = 1 }) catch {};
+                fireWs(self, e, conn.obj, "open", null);
+            }
+            var msgs: std.ArrayList(WsMsg) = .empty;
+            {
+                conn.queue_lock.lock(conn.page.ctx.io) catch {};
+                std.mem.swap(std.ArrayList(WsMsg), &msgs, &conn.queue);
+                conn.queue_lock.unlock(conn.page.ctx.io);
+            }
+            defer msgs.deinit(self.alloc);
+            for (msgs.items) |m| {
+                const ev = self.makeEvent("message", false) catch continue;
+                if (ev == .obj) {
+                    ev.obj.props.put("target", .{ .obj = conn.obj }) catch {};
+                    ev.obj.props.put("origin", .{ .str = conn.origin }) catch {};
+                    ev.obj.props.put("lastEventId", .{ .str = "" }) catch {};
+                    if (m.opcode == 1) {
+                        ev.obj.props.put("data", .{ .str = m.data }) catch {};
+                    } else {
+                        const bt = conn.obj.props.get("binaryType") orelse js.Value{ .str = "blob" };
+                        if (bt == .str and std.mem.eql(u8, bt.str, "arraybuffer")) {
+                            var items: std.ArrayList(js.Value) = .empty;
+                            defer items.deinit(self.alloc);
+                            for (m.data) |b| items.append(self.alloc, .{ .num = @floatFromInt(b) }) catch {};
+                            const arr = e.makeArray(items.items) catch continue;
+                            arr.kind_tag = "ArrayBuffer";
+                            ev.obj.props.put("data", .{ .obj = arr }) catch {};
+                        } else {
+                            const blob = self.makeBlob(m.data, "") catch continue;
+                            ev.obj.props.put("data", blob) catch {};
+                        }
+                    }
+                }
+                fireWs(self, e, conn.obj, "message", ev);
+            }
+            const closed_now = blk: {
+                conn.queue_lock.lock(conn.page.ctx.io) catch {};
+                defer conn.queue_lock.unlock(conn.page.ctx.io);
+                break :blk conn.reader_closed;
+            };
+            if (closed_now and !conn.finished) {
+                conn.finished = true;
+                if (conn.error_pending) fireWs(self, e, conn.obj, "error", null);
+                const ev = self.makeEvent("close", false) catch .undefined;
+                var code: u16 = 1006;
+                var reason: []const u8 = "";
+                {
+                    conn.queue_lock.lock(conn.page.ctx.io) catch {};
+                    code = conn.close_code;
+                    reason = conn.close_reason;
+                    conn.queue_lock.unlock(conn.page.ctx.io);
+                }
+                if (ev == .obj) {
+                    ev.obj.props.put("target", .{ .obj = conn.obj }) catch {};
+                    ev.obj.props.put("code", .{ .num = @floatFromInt(code) }) catch {};
+                    ev.obj.props.put("reason", .{ .str = reason }) catch {};
+                    ev.obj.props.put("wasClean", .{ .bool = code != 1006 }) catch {};
+                }
+                conn.obj.props.put("readyState", .{ .num = 3 }) catch {};
+                fireWs(self, e, conn.obj, "close", ev);
+                if (!conn.joined and conn.thread_done.load(.seq_cst)) {
+                    if (conn.thread) |th| th.join();
+                    conn.thread = null;
+                    conn.joined = true;
+                }
+                _ = self.websockets.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
     pub fn pumpWorkers(self: *Page) void {
         self.activate();
         var i: usize = 0;
@@ -1384,6 +1617,8 @@ pub const Page = struct {
         self.last_eval_text = js.toStringE(e, result) catch "";
         e.flushMicrotasks();
         self.pumpWorkers();
+        self.pumpWebSockets();
+        e.flushMicrotasks();
         return result;
     }
     pub fn clickNode(self: *Page, node: *dom.Node) void {
@@ -4564,6 +4799,33 @@ fn xhrCtorNative(e: *js.Engine, func: *js.Object, this: js.Value, _: []const js.
     o.list = l;
     return .{ .obj = o };
 }
+fn fireWs(page: *Page, e: *js.Engine, obj: *js.Object, type_name: []const u8, ev_in: ?js.Value) void {
+    const ev = ev_in orelse (page.makeEvent(type_name, false) catch .undefined);
+    if (ev == .obj and ev.obj.props.get("target") == null) ev.obj.props.put("target", .{ .obj = obj }) catch {};
+    const handler_name = std.fmt.allocPrint(page.alloc, "on{s}", .{type_name}) catch return;
+    if (js.getProperty(e, .{ .obj = obj }, handler_name)) |hv| {
+        if (hv == .obj and hv.obj.func != null) {
+            _ = js.callValue(e, hv, .{ .obj = obj }, &.{ev}) catch |err| page.reportScriptError(err);
+        }
+    } else |_| {}
+    if (obj.props.get("__state")) |sv| {
+        if (sv == .obj) {
+            if (sv.obj.props.get("__listeners")) |lv| {
+                if (lv == .obj and lv.obj.items != null) {
+                    const items = lv.obj.items.?.items;
+                    var i: usize = 0;
+                    while (i + 1 < items.len) : (i += 2) {
+                        const lt = items[i];
+                        const cb = items[i + 1];
+                        if (lt == .str and std.mem.eql(u8, lt.str, type_name) and cb == .obj and cb.obj.func != null) {
+                            _ = js.callValue(e, cb, .{ .obj = obj }, &.{ev}) catch |err| page.reportScriptError(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 fn fireXhr(page: *Page, e: *js.Engine, xhr: *js.Object, type_name: []const u8) void {
     const handler_name = std.fmt.allocPrint(page.alloc, "on{s}", .{type_name}) catch return;
     const hv = js.getProperty(e, .{ .obj = xhr }, handler_name) catch return;
@@ -6259,7 +6521,7 @@ fn eventSourceCtorNative(e: *js.Engine, func: *js.Object, this: js.Value, args: 
     try o.props.put("dispatchEvent", .{ .obj = try e.makeNative("dispatchEvent", 1, noopPageNative) });
     return .{ .obj = o };
 }
-fn webSocketCtorNative(e: *js.Engine, func: *js.Object, this: js.Value, args: []const js.Value) !js.Value {
+fn webSocketCtorNative(e: *js.Engine, func: *js.Object, this: js.Value, args: []const js.Value) js.Error!js.Value {
     var o: *js.Object = undefined;
     if (this == .obj and this.obj.kind_tag.len == 0) {
         o = this.obj;
@@ -6267,7 +6529,37 @@ fn webSocketCtorNative(e: *js.Engine, func: *js.Object, this: js.Value, args: []
         o = try e.makeObject(ctorPrototypePub(func) orelse e.obj_proto);
     }
     o.kind_tag = "WebSocket";
-    try o.props.put("url", .{ .str = try js.toStringE(e, argOr(args, 0)) });
+    const page = active_page orelse {
+        try o.props.put("url", .{ .str = try js.toStringE(e, argOr(args, 0)) });
+        try o.props.put("readyState", .{ .num = 3 });
+        try o.props.put("binaryType", .{ .str = "blob" });
+        try o.props.put("bufferedAmount", .{ .num = 0 });
+        try o.props.put("extensions", .{ .str = "" });
+        try o.props.put("protocol", .{ .str = "" });
+        try o.props.put("onopen", .null);
+        try o.props.put("onclose", .null);
+        try o.props.put("onerror", .null);
+        try o.props.put("onmessage", .null);
+        try o.props.put("send", .{ .obj = try e.makeNative("send", 1, webSocketMethod) });
+        try o.props.put("close", .{ .obj = try e.makeNative("close", 2, webSocketMethod) });
+        try o.props.put("addEventListener", .{ .obj = try e.makeNative("addEventListener", 2, webSocketMethod) });
+        try o.props.put("removeEventListener", .{ .obj = try e.makeNative("removeEventListener", 2, webSocketMethod) });
+        try o.props.put("dispatchEvent", .{ .obj = try e.makeNative("dispatchEvent", 1, webSocketMethod) });
+        return .{ .obj = o };
+    };
+    page.activate();
+    const url_str = try js.toStringE(e, argOr(args, 0));
+    const parts = splitUrl(url_str);
+    const is_wss = std.mem.eql(u8, parts.scheme, "wss");
+    if (!std.mem.eql(u8, parts.scheme, "ws") and !is_wss) return e.typeError("Invalid WebSocket URL");
+    const default_port: u16 = if (is_wss) 443 else 80;
+    const port: u16 = if (parts.port) |ps| std.fmt.parseInt(u16, ps, 10) catch default_port else default_port;
+    const state = try e.makeObject(e.obj_proto);
+    state.kind_tag = "WsState";
+    const listeners_arr = try e.makeArray(&.{});
+    try state.props.put("__listeners", .{ .obj = listeners_arr });
+    try o.props.put("__state", .{ .obj = state });
+    try o.props.put("url", .{ .str = url_str });
     try o.props.put("readyState", .{ .num = 0 });
     try o.props.put("binaryType", .{ .str = "blob" });
     try o.props.put("bufferedAmount", .{ .num = 0 });
@@ -6279,18 +6571,234 @@ fn webSocketCtorNative(e: *js.Engine, func: *js.Object, this: js.Value, args: []
     try o.props.put("onmessage", .null);
     try o.props.put("send", .{ .obj = try e.makeNative("send", 1, webSocketMethod) });
     try o.props.put("close", .{ .obj = try e.makeNative("close", 2, webSocketMethod) });
-    try o.props.put("addEventListener", .{ .obj = try e.makeNative("addEventListener", 2, noopPageNative) });
-    try o.props.put("removeEventListener", .{ .obj = try e.makeNative("removeEventListener", 2, noopPageNative) });
-    try o.props.put("dispatchEvent", .{ .obj = try e.makeNative("dispatchEvent", 1, noopPageNative) });
+    try o.props.put("addEventListener", .{ .obj = try e.makeNative("addEventListener", 2, webSocketMethod) });
+    try o.props.put("removeEventListener", .{ .obj = try e.makeNative("removeEventListener", 2, webSocketMethod) });
+    try o.props.put("dispatchEvent", .{ .obj = try e.makeNative("dispatchEvent", 1, webSocketMethod) });
+    var protos: std.ArrayList(u8) = .empty;
+    defer protos.deinit(page.alloc);
+    if (args.len > 1) {
+        const p2 = args[1];
+        if (p2 == .str and p2.str.len > 0) {
+            try protos.appendSlice(page.alloc, p2.str);
+        } else if (p2 == .obj and p2.obj.items != null) {
+            for (p2.obj.items.?.items) |it| {
+                if (protos.items.len > 0) try protos.appendSlice(page.alloc, ", ");
+                try protos.appendSlice(page.alloc, try js.toStringE(e, it));
+            }
+        }
+    }
+    const origin = try std.fmt.allocPrint(page.alloc, "{s}://{s}{s}", .{ parts.scheme, parts.host, if (parts.port) |ps| try std.fmt.allocPrint(page.alloc, ":{s}", .{ps}) else "" });
+    const conn = try page.alloc.create(WsConn);
+    const fail = struct {
+        fn f(pg: *Page, cn: *WsConn) !void {
+            cn.error_pending = true;
+            cn.reader_closed = true;
+            cn.obj.props.put("readyState", .{ .num = 2 }) catch {};
+            try pg.websockets.append(pg.alloc, cn);
+        }
+    }.f;
+    const stream = tcpConnect(page.ctx, parts.host, port) catch {
+        conn.* = .{
+            .page = page,
+            .obj = o,
+            .origin = origin,
+            .stream = undefined,
+            .tcp_reader = undefined,
+            .tcp_writer = undefined,
+            .reader = undefined,
+            .writer = undefined,
+            .has_stream = false,
+        };
+        try fail(page, conn);
+        return .{ .obj = o };
+    };
+    const read_buf = try page.alloc.alloc(u8, 65536);
+    const write_buf = try page.alloc.alloc(u8, 65536);
+    var tcp_reader = stream.reader(page.ctx.io, read_buf);
+    var tcp_writer = stream.writer(page.ctx.io, write_buf);
+    conn.* = .{
+        .page = page,
+        .obj = o,
+        .origin = origin,
+        .stream = stream,
+        .tcp_reader = tcp_reader,
+        .tcp_writer = tcp_writer,
+        .reader = undefined,
+        .writer = undefined,
+    };
+    conn.reader = &conn.tcp_reader.interface;
+    conn.writer = &conn.tcp_writer.interface;
+    if (is_wss) {
+        page.ctx.ensureCa() catch {
+            stream.socket.close(page.ctx.io);
+            try fail(page, conn);
+            return .{ .obj = o };
+        };
+        var entropy: [tls_client.Client.Options.entropy_len]u8 = undefined;
+        std.Io.random(page.ctx.io, &entropy);
+        const tls_read = try page.alloc.alloc(u8, 32768);
+        const tls_write = try page.alloc.alloc(u8, 32768);
+        var alert_val: std.crypto.tls.Alert = undefined;
+        var prof_use = tls_client.Profile.sleepycat;
+        prof_use.alpn = &.{"http/1.1"};
+        const tls_c = try page.alloc.create(tls_client.Client);
+        tls_c.* = tls_client.Client.init(&tcp_reader.interface, &tcp_writer.interface, .{
+            .host = .{ .explicit = parts.host },
+            .ca = .{ .bundle = .{ .gpa = page.alloc, .io = page.ctx.io, .lock = &page.ctx.ca_lock, .bundle = &page.ctx.ca_bundle } },
+            .write_buffer = tls_write,
+            .read_buffer = tls_read,
+            .entropy = &entropy,
+            .realtime_now = std.Io.Clock.real.now(page.ctx.io),
+            .profile = prof_use,
+            .allow_truncation_attacks = true,
+            .alert = &alert_val,
+        }) catch {
+            stream.socket.close(page.ctx.io);
+            try fail(page, conn);
+            return .{ .obj = o };
+        };
+        if (std.mem.eql(u8, tls_c.negotiated_alpn orelse "", "h2")) {
+            stream.socket.close(page.ctx.io);
+            try fail(page, conn);
+            return .{ .obj = o };
+        }
+        conn.tls = tls_c;
+        conn.reader = &tls_c.reader;
+        conn.writer = &tls_c.writer;
+    }
+    var key_bytes: [16]u8 = undefined;
+    std.Io.random(page.ctx.io, &key_bytes);
+    const key_b64 = try b64Encode(page.alloc, &key_bytes);
+    const path_q = blk: {
+        var aw: std.Io.Writer.Allocating = .init(page.alloc);
+        try aw.writer.writeAll(if (parts.path.len == 0) "/" else parts.path);
+        if (parts.query) |q| {
+            try aw.writer.writeByte('?');
+            try aw.writer.writeAll(q);
+        }
+        break :blk try aw.toOwnedSlice();
+    };
+    const authority = if (parts.port) |pt| try std.fmt.allocPrint(page.alloc, "{s}:{s}", .{ parts.host, pt }) else parts.host;
+    {
+        var req: std.Io.Writer.Allocating = .init(page.alloc);
+        defer req.deinit();
+        try req.writer.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n", .{ path_q, authority, key_b64 });
+        if (protos.items.len > 0) try req.writer.print("Sec-WebSocket-Protocol: {s}\r\n", .{protos.items});
+        const po = splitUrl(page.url);
+        if (std.mem.eql(u8, po.scheme, "http") or std.mem.eql(u8, po.scheme, "https")) {
+            try req.writer.print("Origin: {s}://{s}\r\n", .{ po.scheme, po.host });
+        }
+        try req.writer.writeAll("\r\n");
+        conn.writer.writeAll(req.writer.buffered()) catch {
+            stream.socket.close(page.ctx.io);
+            try fail(page, conn);
+            return .{ .obj = o };
+        };
+        conn.writer.flush() catch {
+            stream.socket.close(page.ctx.io);
+            try fail(page, conn);
+            return .{ .obj = o };
+        };
+    }
+    const status_line = readLineAlloc(conn.reader, page.alloc, 8192) catch {
+        stream.socket.close(page.ctx.io);
+        try fail(page, conn);
+        return .{ .obj = o };
+    };
+    if (status_line.len == 0 or !std.mem.containsAtLeast(u8, status_line, 1, " 101")) {
+        stream.socket.close(page.ctx.io);
+        try fail(page, conn);
+        return .{ .obj = o };
+    }
+    var accept_hdr: ?[]const u8 = null;
+    var proto_hdr: ?[]const u8 = null;
+    while (true) {
+        const line = readLineAlloc(conn.reader, page.alloc, 8192) catch break;
+        if (line.len <= 2) break;
+        const trimmed = std.mem.trim(u8, line, "\r\n");
+        if (std.ascii.startsWithIgnoreCase(trimmed, "sec-websocket-accept:")) {
+            accept_hdr = std.mem.trim(u8, trimmed[21..], " \t");
+        } else if (std.ascii.startsWithIgnoreCase(trimmed, "sec-websocket-protocol:")) {
+            proto_hdr = std.mem.trim(u8, trimmed[23..], " \t");
+        }
+    }
+    if (proto_hdr) |ph| try o.props.put("protocol", .{ .str = ph });
+    if (accept_hdr) |ah| {
+        var hash_in: std.ArrayList(u8) = .empty;
+        defer hash_in.deinit(page.alloc);
+        try hash_in.appendSlice(page.alloc, key_b64);
+        try hash_in.appendSlice(page.alloc, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(hash_in.items, &digest, .{});
+        const expect = try b64Encode(page.alloc, &digest);
+        if (!std.mem.eql(u8, std.mem.trim(u8, ah, " \t"), expect)) {
+            stream.socket.close(page.ctx.io);
+            try fail(page, conn);
+            return .{ .obj = o };
+        }
+    }
+    conn.thread = std.Thread.spawn(.{ .allocator = page.alloc }, wsReaderMain, .{conn}) catch {
+        stream.socket.close(page.ctx.io);
+        try fail(page, conn);
+        return .{ .obj = o };
+    };
+    try page.websockets.append(page.alloc, conn);
     return .{ .obj = o };
 }
-fn webSocketMethod(e: *js.Engine, func: *js.Object, this: js.Value, _: []const js.Value) !js.Value {
+fn webSocketMethod(e: *js.Engine, func: *js.Object, this: js.Value, args: []const js.Value) js.Error!js.Value {
     const name = func.func.?.name;
-    if (std.mem.eql(u8, name, "close") and this == .obj) {
-        try this.obj.props.put("readyState", .{ .num = 3 });
+    const page = active_page orelse return .undefined;
+    page.activate();
+    if (this != .obj) return e.typeError("WebSocket method called on non-object");
+    const obj = this.obj;
+    if (std.mem.eql(u8, name, "addEventListener")) {
+        if (obj.props.get("__state")) |sv| {
+            if (sv == .obj) {
+                if (sv.obj.props.get("__listeners")) |lv| {
+                    if (lv == .obj and lv.obj.items != null) {
+                        const list = lv.obj.items.?;
+                        try list.append(page.alloc, .{ .str = try js.toStringE(e, argOr(args, 0)) });
+                        try list.append(page.alloc, argOr(args, 1));
+                    }
+                }
+            }
+        }
+        return .undefined;
     }
+    if (std.mem.eql(u8, name, "removeEventListener") or std.mem.eql(u8, name, "dispatchEvent")) return .undefined;
+    const conn = page.wsConnFor(obj) orelse return .undefined;
     if (std.mem.eql(u8, name, "send")) {
-        return e.typeError("WebSocket is not connected");
+        const rs = obj.props.get("readyState") orelse js.Value{ .num = 3 };
+        if (rs != .num or rs.num != 1) return e.typeError("WebSocket is not open");
+        const data = argOr(args, 0);
+        if (data == .str) {
+            wsWriteFrame(conn, 1, data.str) catch return e.typeError("WebSocket send failed");
+        } else {
+            const bytes = (try bodyBytesFromValue(page, e, data)) orelse "";
+            wsWriteFrame(conn, 2, bytes) catch return e.typeError("WebSocket send failed");
+        }
+        return .undefined;
+    }
+    if (std.mem.eql(u8, name, "close")) {
+        const rs = obj.props.get("readyState") orelse js.Value{ .num = 3 };
+        if (rs == .num and rs.num == 3) return .undefined;
+        var code: u16 = 1000;
+        if (args.len > 0 and args[0] == .num) code = @intFromFloat(@max(0, @min(4999, args[0].num)));
+        const reason = if (args.len > 1) try js.toStringE(e, args[1]) else "";
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(page.alloc);
+        var cb: [2]u8 = undefined;
+        std.mem.writeInt(u16, &cb, code, .big);
+        try payload.appendSlice(page.alloc, &cb);
+        try payload.appendSlice(page.alloc, reason[0..@min(reason.len, 123)]);
+        wsWriteFrame(conn, 8, payload.items) catch {};
+        conn.queue_lock.lock(conn.page.ctx.io) catch {};
+        conn.close_code = code;
+        conn.close_reason = reason;
+        conn.queue_lock.unlock(conn.page.ctx.io);
+        try obj.props.put("readyState", .{ .num = 2 });
+        if (conn.has_stream) conn.stream.shutdown(page.ctx.io, .both) catch {};
+        return .undefined;
     }
     return .undefined;
 }

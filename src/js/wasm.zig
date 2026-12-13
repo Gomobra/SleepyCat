@@ -103,6 +103,7 @@ pub const Memory = struct {
     max_pages: ?u32,
     shared: bool = false,
     waiters: std.atomic.Value(u32) = .init(0),
+    notify_gen: std.atomic.Value(u64) = .init(0),
     pub fn pages(self: *Memory) u32 {
         return @intCast(self.data.len / 65536);
     }

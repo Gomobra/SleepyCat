@@ -1018,7 +1018,16 @@ fn atomicBytes(f: *Frame, ma: MemArg, addr: u64, size: usize) Error![]u8 {
     return loadBytes(f, ma, addr, size);
 }
 fn nowMonoNs() i64 {
-    if (comptime builtin.os.tag == .windows) return @intCast(std.time.nanoTimestamp());
+    if (comptime builtin.os.tag == .windows) {
+        const FileTime = extern struct { lo: u32, hi: u32 };
+        const win = struct {
+            extern "kernel32" fn GetSystemTimeAsFileTime(*FileTime) void;
+        };
+        var ft: FileTime = undefined;
+        win.GetSystemTimeAsFileTime(&ft);
+        const val: i64 = (@as(i64, ft.hi) << 32) | ft.lo;
+        return (val - 116444736000000000) * 100;
+    }
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts) != 0) return 0;
     const sec = if (comptime @hasField(@TypeOf(ts), "tv_sec")) ts.tv_sec else ts.sec;
@@ -1032,28 +1041,19 @@ fn atomicLoadWord(p32: *u32, is64: bool) u64 {
     }
     return @atomicLoad(u32, p32, .seq_cst);
 }
-extern "kernel32" fn WakeByAddressSingle(address: *const anyopaque) callconv(.winapi) void;
-extern "kernel32" fn WakeByAddressAll(address: *const anyopaque) callconv(.winapi) void;
-extern "kernel32" fn WaitOnAddress(address: *const anyopaque, compare_address: *const anyopaque, address_size: usize, dw_milliseconds: u32) callconv(.winapi) i32;
 pub fn atomicNotifyAt(mem: *Memory, p32: *u32, count: i32) i32 {
     if (count == 0) return 0;
+    _ = mem.notify_gen.fetchAdd(1, .seq_cst);
     if (builtin.os.tag == .linux) {
         const val: u32 = if (count < 0) std.math.maxInt(u32) else @intCast(count);
         const r = std.os.linux.futex(p32, .{ .cmd = .WAKE, .private = true }, val, .{ .timeout = null }, null, 0);
         const sr: isize = @bitCast(r);
         if (sr <= 0) return 0;
         return @intCast(@min(@as(u64, @intCast(sr)), @as(u64, std.math.maxInt(i32))));
-    } else if (builtin.os.tag == .windows) {
-        const n = mem.waiters.load(.seq_cst);
-        if (count < 0) {
-            WakeByAddressAll(p32);
-            return @intCast(n);
-        }
-        var i: i32 = 0;
-        while (i < count) : (i += 1) WakeByAddressSingle(p32);
-        return @intCast(@min(@as(u32, @intCast(count)), n));
     }
-    return 0;
+    const n = mem.waiters.load(.seq_cst);
+    if (count < 0) return @intCast(n);
+    return @intCast(@min(@as(u32, @intCast(count)), n));
 }
 fn atomicWait(f: *Frame, instr: Instr, addr: u64, expected: u64, timeout_ns: i64, is64: bool) Error!i32 {
     const ma = instr.imm.memarg;
@@ -1065,10 +1065,10 @@ fn atomicWait(f: *Frame, instr: Instr, addr: u64, expected: u64, timeout_ns: i64
     if (atomicLoadWord(p32, is64) != expected) return 2;
     if (timeout_ns == 0) return 1;
     const deadline: i64 = if (timeout_ns < 0) std.math.maxInt(i64) else nowMonoNs() +% timeout_ns;
-    var exp32v: u32 = @truncate(expected);
-    var exp64v: u64 = expected;
+    const exp32v: u32 = @truncate(expected);
     _ = mem.waiters.fetchAdd(1, .seq_cst);
     defer _ = mem.waiters.fetchSub(1, .seq_cst);
+    const gen0 = mem.notify_gen.load(.seq_cst);
     while (true) {
         const now = nowMonoNs();
         if (now >= deadline) return 1;
@@ -1083,14 +1083,9 @@ fn atomicWait(f: *Frame, instr: Instr, addr: u64, expected: u64, timeout_ns: i64
             if (eno == @intFromEnum(std.posix.E.TIMEDOUT)) return 1;
             if (atomicLoadWord(p32, is64) != expected) return 0;
             continue;
-        } else if (builtin.os.tag == .windows) {
-            const ms: u32 = if (deadline == std.math.maxInt(i64)) 0xFFFFFFFF else @intCast(@min((remaining + 999_999) / 1_000_000, @as(u64, 0xFFFFFFFE)));
-            const pcmp: *const anyopaque = if (is64) @ptrCast(&exp64v) else @ptrCast(&exp32v);
-            if (WaitOnAddress(p32, pcmp, sz, ms) != 0) return 0;
-            if (atomicLoadWord(p32, is64) != expected) return 0;
-            continue;
         } else {
-            std.Thread.sleep(@min(remaining, 1_000_000));
+            std.Thread.yield() catch {};
+            if (mem.notify_gen.load(.seq_cst) != gen0) return 0;
             if (atomicLoadWord(p32, is64) != expected) return 0;
         }
     }
