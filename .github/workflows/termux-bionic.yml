@@ -2,6 +2,10 @@ name: Build Native in Termux Bionic
 on: [push, workflow_dispatch]
 jobs:
   build-bionic:
+    permissions:
+      contents: read
+      issues: write
+      checks: write
     runs-on: ubuntu-24.04-arm
     container:
       image: termux/termux-docker:aarch64
@@ -41,6 +45,19 @@ jobs:
                   print("issue created", r.status)
           except Exception as e:
               print("issue create failed", e)
+          try:
+              h = {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"}
+              repo = os.environ["GITHUB_REPOSITORY"]
+              rid = os.environ["GITHUB_RUN_ID"]
+              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{rid}/jobs", headers=h)) as r:
+                  jobs = json.load(r)["jobs"]
+              job = [j for j in jobs if j["status"] == "in_progress" and j["name"] == "build-bionic"][0]
+              ann = json.dumps({"output": {"title": "termux build log", "summary": "zig build output", "annotations": [{"path": ".github/workflows/termux-bionic.yml", "start_line": 1, "end_line": 1, "annotation_level": "failure", "title": "termux build log", "message": log}]}}).encode()
+              req2 = urllib.request.Request(f"https://api.github.com/repos/{repo}/check-runs/{job['id']}/annotations", data=ann, headers=h, method="POST")
+              with urllib.request.urlopen(req2) as r:
+                  print("annotation created", r.status)
+          except Exception as e:
+              print("annotation failed", e)
           PYEOF
           cat "$W/build.log"
           exit 1
