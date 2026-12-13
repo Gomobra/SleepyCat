@@ -5,8 +5,13 @@ on:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: repo
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        working-directory: .
+        run: git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" repo
       - name: Install Zig 0.17.1
         run: |
           curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
