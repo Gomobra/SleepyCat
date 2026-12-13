@@ -11,21 +11,18 @@ jobs:
         run: |
           pkg update -y
           pkg install -y git zig curl
-      - name: Cek git zig curl
-        run: |
-          echo HOME=$HOME
-          echo PATH=$PATH
-          git --version
-          zig version
-          curl --version | head -1
       - name: Unduh sumber
         run: |
-          mkdir -p "$HOME/work/repo"
-          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$HOME/work/src.tar.gz"
-          tar -xzf "$HOME/work/src.tar.gz" -C "$HOME/work/repo" --strip-components=1
-          ls "$HOME/work/repo"
+          id
+          echo HOME=$HOME
+          W=/data/data/com.termux/files/usr/work
+          mkdir -p "$W/repo"
+          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
+          tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
+          ls "$W/repo"
       - name: Build Native Bionic Binary
         run: |
-          cd "$HOME/work/repo"
+          cd /data/data/com.termux/files/usr/work/repo
+          zig version
           zig build -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
