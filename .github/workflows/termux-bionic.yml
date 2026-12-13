@@ -1,0 +1,21 @@
+name: Build Native in Termux Bionic
+on: [push, workflow_dispatch]
+jobs:
+  build-bionic:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: termux/termux-docker:aarch64
+      options: --user 1000:1000
+    steps:
+      - name: Install alat
+        run: |
+          pkg update -y
+          pkg install -y git zig
+      - name: Checkout
+        run: git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" repo
+      - name: Build Native Bionic Binary
+        working-directory: repo
+        run: |
+          zig version
+          zig build -Doptimize=ReleaseFast
+          zig-out/bin/sleepycat eval "40+2"
