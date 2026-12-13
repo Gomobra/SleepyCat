@@ -1,0 +1,29 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.1
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Native build and test
+        run: |
+          zig build
+          zig build test
+      - name: Cross x86_64-linux-gnu
+        run: zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast
+      - name: Cross aarch64-linux-musl
+        run: |
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
+          cp zig-out/bin/sleepycat /tmp/sleepycat-aarch64
+      - name: Smoke aarch64 binary under qemu
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          qemu-aarch64 /tmp/sleepycat-aarch64 eval "40+2"
