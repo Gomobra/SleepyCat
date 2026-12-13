@@ -35,10 +35,7 @@ jobs:
       - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          command -v getprop || echo NOGETPROP_ON_PATH
-          getprop ro.build.version.sdk || echo GETPROP_RUN_FAIL
-          ls -l /system/bin/getprop /usr/bin/getprop /data/data/com.termux/files/usr/bin/getprop 2>&1 || true
-          head -2 /data/data/com.termux/files/usr/bin/getprop || true
-          ls -l /data/data/com.termux/files/usr/bin/sh || true
+          export ZIG_GLOBAL_CACHE_DIR=/data/data/com.termux/files/usr/work/zig-global-cache
+          export ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache"
           zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
