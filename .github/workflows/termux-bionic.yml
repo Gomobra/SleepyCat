@@ -7,15 +7,26 @@ jobs:
       image: termux/termux-docker:aarch64
       options: --user 1000:1000
     steps:
-      - name: Build Native Bionic Binary
+      - name: Install alat
         run: |
-          set -x
           pkg update -y
           pkg install -y git zig curl
-          mkdir -p /tmp "$HOME/work/repo"
+      - name: Cek git zig curl
+        run: |
+          echo HOME=$HOME
+          echo PATH=$PATH
+          git --version
+          zig version
+          curl --version | head -1
+      - name: Unduh sumber
+        run: |
+          mkdir -p "$HOME/work/repo"
           curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$HOME/work/src.tar.gz"
           tar -xzf "$HOME/work/src.tar.gz" -C "$HOME/work/repo" --strip-components=1
+          ls "$HOME/work/repo"
+      - name: Build Native Bionic Binary
+        working-directory: /root
+        run: |
           cd "$HOME/work/repo"
-          zig version
           zig build -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
