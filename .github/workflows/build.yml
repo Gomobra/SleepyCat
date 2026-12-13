@@ -35,4 +35,4 @@ jobs:
       - name: Run aarch64 tests under qemu
         run: |
           zig build test -Dtest-no-exec=true -Dtarget=aarch64-linux-musl
-          qemu-aarch64 $(find .zig-cache -name test -type f | head -1)
+          qemu-aarch64 zig-out/bin/test

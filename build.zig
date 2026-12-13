@@ -22,7 +22,9 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run unit tests");
     if (test_no_exec) {
+        b.installArtifact(tests);
         test_step.dependOn(&tests.step);
+        test_step.dependOn(b.getInstallStep());
     } else {
         const test_run = b.addRunArtifact(tests);
         test_step.dependOn(&test_run.step);
