@@ -36,3 +36,15 @@ jobs:
         run: |
           zig build test -Dtest-no-exec=true -Dtarget=aarch64-linux-musl
           qemu-aarch64 zig-out/bin/test
+      - name: X11 GUI smoke under Xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb x11-apps
+          zig build
+          Xvfb :99 -screen 0 1024x768x24 &
+          sleep 2
+          DISPLAY=:99 SLEEPYCAT_DISPLAY_BACKEND=x11 timeout 20 zig-out/bin/sleepycat gui https://example.com &
+          sleep 8
+          xwininfo -display :99 -root -tree > /tmp/xwin.txt
+          cat /tmp/xwin.txt
+          grep -qi sleepycat /tmp/xwin.txt
