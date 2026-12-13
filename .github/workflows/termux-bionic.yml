@@ -29,5 +29,5 @@ jobs:
       - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          zig build -Doptimize=ReleaseFast
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
