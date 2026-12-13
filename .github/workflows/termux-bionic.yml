@@ -10,7 +10,15 @@ jobs:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y git zig curl
+          pkg install -y git curl xz-utils
+      - name: Pasang Zig 0.17.1
+        run: |
+          W=/data/data/com.termux/files/usr/work
+          mkdir -p "$W"
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
+          tar -xf "$W/zig.tar.xz" -C "$W"
+          ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
+          zig version
       - name: Unduh sumber
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -18,12 +26,6 @@ jobs:
           curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
           ls "$W/repo"
-      - name: Cek direktori
-        run: |
-          cd /data/data/com.termux/files/usr/work/repo
-          pwd
-          ls
-          zig version
       - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
