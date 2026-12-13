@@ -13,7 +13,19 @@ pub const TypeDef = struct {
     pub const Kind = union(enum) { func: FuncType, struct_: []FieldType, array: FieldType };
 };
 pub const HeapObj = struct { type_idx: u32, is_array: bool, fields: []WVal };
-pub const JitCtx = struct { locals: [*]i64, stack: [*]i64, mem_data: [*]u8, mem_len: u64, sp: u64 };
+pub const JitCtx = struct {
+    locals: [*]i64,
+    stack: [*]i64,
+    mem_data: [*]u8,
+    mem_len: u64,
+    sp: u64,
+    call_args: [*]i64,
+    call_results: [*]i64,
+    call_fn: *const fn (*JitCtx, *Instance, u32) callconv(.c) i32,
+    inst: *Instance,
+    expect_type: u32,
+    alloc: std.mem.Allocator,
+};
 pub const JitFn = *const fn (*JitCtx) callconv(.c) i32;
 fn jitSupported() bool {
     return builtin.cpu.arch == .x86_64 and (builtin.os.tag == .windows or builtin.os.tag == .linux);
@@ -150,6 +162,9 @@ pub const Instance = struct {
     jit_tried: []bool = &.{},
     jit_counts: []u32 = &.{},
     jit_stack: []u32 = &.{},
+    jit_callbuf: []u32 = &.{},
+    trap_code: u32 = 0,
+    jit_depth: u32 = 0,
     jit_enabled: bool = true,
 };
 
@@ -3023,6 +3038,7 @@ const GenBlock = struct { start_h: usize, params: usize, results: usize, is_loop
 const BinKind = enum { add, sub, mul, div_s, div_u, rem_s, rem_u, and_, or_, xor_, shl, shr_s, shr_u, rotl, rotr };
 const Gen = struct {
     alloc: std.mem.Allocator,
+    inst: *Instance,
     code: std.ArrayList(u8) = .empty,
     labels: std.ArrayList(JitLabel) = .empty,
     blocks: std.ArrayList(GenBlock) = .empty,
@@ -3032,8 +3048,11 @@ const Gen = struct {
     trap_oob: usize = 0,
     trap_div0: usize = 0,
     trap_ovf: usize = 0,
+    trap_conv: usize = 0,
     epilogue: usize = 0,
     ok_label: usize = 0,
+    max_nargs: usize = 0,
+    max_nres: usize = 0,
 
     fn e8(self: *Gen, b: u8) Error!void {
         try self.code.append(self.alloc, b);
@@ -3606,6 +3625,243 @@ const Gen = struct {
         try self.movqFromXmm0();
         try self.pushFrom(0);
     }
+    fn numericType(t: ValType) bool {
+        return t == .i32 or t == .i64 or t == .f32 or t == .f64;
+    }
+    fn callHelper(self: *Gen, direct_idx: ?u32, expect_type: u32, nargs: usize, index_on_top: bool) Error!void {
+        if (nargs > self.max_nargs) self.max_nargs = nargs;
+        const base_disp: i64 = if (index_on_top) -1 else 0;
+        if (nargs > 0) {
+            try self.e8(0x49);
+            try self.e8(0x8B);
+            try self.e8(0x8C);
+            try self.e8(0x24);
+            try self.e32(@intCast(@offsetOf(JitCtx, "call_args")));
+            for (0..nargs) |i| {
+                try self.loadSlot(0, @intCast((@as(i64, @intCast(i)) - @as(i64, @intCast(nargs)) + base_disp) * 8));
+                try self.e8(0x48);
+                try self.e8(0x89);
+                try self.e8(0x81);
+                try self.e32(@intCast(i * 8));
+            }
+        }
+        if (index_on_top) try self.popTo(0);
+        try self.e8(0x49);
+        try self.e8(0xC7);
+        try self.e8(0xC5);
+        try self.e32(@intCast(self.cur_h - nargs));
+        self.cur_h -= nargs;
+        try self.e8(0x41);
+        try self.e8(0xC7);
+        try self.e8(0x84);
+        try self.e8(0x24);
+        try self.e32(@intCast(@offsetOf(JitCtx, "expect_type")));
+        try self.e32(@bitCast(expect_type));
+        try self.e8(0x49);
+        try self.e8(0x8B);
+        try self.e8(0x94);
+        try self.e8(0x24);
+        try self.e32(@intCast(@offsetOf(JitCtx, "inst")));
+        if (direct_idx) |di| {
+            try self.e8(0x49);
+            try self.e8(0xC7);
+            try self.e8(0xC0);
+            try self.e32(@intCast(di));
+        } else {
+            try self.e8(0x49);
+            try self.e8(0x89);
+            try self.e8(0xC0);
+        }
+        try self.e8(0x4C);
+        try self.e8(0x89);
+        try self.e8(0xE1);
+        try self.e8(0x50);
+        try self.e8(0x41);
+        try self.e8(0xFF);
+        try self.e8(0x94);
+        try self.e8(0x24);
+        try self.e32(@intCast(@offsetOf(JitCtx, "call_fn")));
+        try self.e8(0x59);
+        try self.e8(0x85);
+        try self.e8(0xC0);
+        try self.jccLabel(0x85, self.epilogue);
+    }
+    fn emitCall(self: *Gen, direct_idx: ?u32, expect_type: u32, nargs: usize, nres: usize, index_on_top: bool) Error!void {
+        if (nres > self.max_nres) self.max_nres = nres;
+        try self.callHelper(direct_idx, expect_type, nargs, index_on_top);
+        if (nres > 0) {
+            try self.e8(0x49);
+            try self.e8(0x8B);
+            try self.e8(0x8C);
+            try self.e8(0x24);
+            try self.e32(@intCast(@offsetOf(JitCtx, "call_results")));
+            for (0..nres) |i| {
+                try self.e8(0x48);
+                try self.e8(0x8B);
+                try self.e8(0x81);
+                try self.e32(@intCast(i * 8));
+                try self.pushFrom(0);
+            }
+        }
+    }
+    fn emitTailCall(self: *Gen, direct_idx: ?u32, expect_type: u32, nargs: usize, nres: usize, index_on_top: bool) Error!void {
+        if (nres > self.max_nres) self.max_nres = nres;
+        try self.callHelper(direct_idx, expect_type, nargs, index_on_top);
+        try self.e8(0x49);
+        try self.e8(0xC7);
+        try self.e8(0xC5);
+        try self.e32(0);
+        if (nres > 0) {
+            try self.e8(0x49);
+            try self.e8(0x8B);
+            try self.e8(0x8C);
+            try self.e8(0x24);
+            try self.e32(@intCast(@offsetOf(JitCtx, "call_results")));
+            for (0..nres) |i| {
+                try self.e8(0x48);
+                try self.e8(0x8B);
+                try self.e8(0x81);
+                try self.e32(@intCast(i * 8));
+                try self.storeSlot(0, @intCast(i * 8));
+            }
+        }
+        try self.e8(0x49);
+        try self.e8(0xC7);
+        try self.e8(0xC5);
+        try self.e32(@intCast(nres));
+        try self.jmpLabel(self.ok_label);
+    }
+    fn loadConstXmm1f(self: *Gen, bits: u64) Error!void {
+        try self.e8(0x48);
+        try self.e8(0xB9);
+        try self.e64(bits);
+        try self.movqToXmm1();
+    }
+    fn floatTrunc(self: *Gen, src64: bool, dst64: bool, unsigned: bool) Error!void {
+        try self.popTo(0);
+        try self.movqToXmm0();
+        if (!src64) {
+            try self.e8(0xF3);
+            try self.e8(0x0F);
+            try self.e8(0x5A);
+            try self.e8(0xC0);
+        }
+        const lo: f64 = if (!dst64 and !unsigned) -2147483649.0 else if (!unsigned) -9223372036854775809.0 else -1.0;
+        const hi: f64 = if (!dst64 and !unsigned) 2147483648.0 else if (!dst64) 4294967296.0 else if (!unsigned) 9223372036854775808.0 else 18446744073709551616.0;
+        const ok1 = try self.newLabel();
+        const ok2 = try self.newLabel();
+        try self.loadConstXmm1f(@bitCast(lo));
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0x2F);
+        try self.e8(0xC1);
+        try self.jccLabel(0x87, ok1);
+        try self.jmpLabel(self.trap_conv);
+        try self.bind(ok1);
+        try self.loadConstXmm1f(@bitCast(hi));
+        try self.e8(0x66);
+        try self.e8(0x0F);
+        try self.e8(0x2F);
+        try self.e8(0xC1);
+        try self.jccLabel(0x82, ok2);
+        try self.jmpLabel(self.trap_conv);
+        try self.bind(ok2);
+        if (!unsigned) {
+            try self.e8(0xF2);
+            try self.rex(dst64);
+            try self.e8(0x0F);
+            try self.e8(0x2C);
+            try self.e8(0xC0);
+        } else if (!dst64) {
+            try self.e8(0xF2);
+            try self.e8(0x48);
+            try self.e8(0x0F);
+            try self.e8(0x2C);
+            try self.e8(0xC0);
+        } else {
+            const small = try self.newLabel();
+            const done = try self.newLabel();
+            try self.loadConstXmm1f(@bitCast(@as(f64, 9223372036854775808.0)));
+            try self.e8(0x66);
+            try self.e8(0x0F);
+            try self.e8(0x2F);
+            try self.e8(0xC1);
+            try self.jccLabel(0x82, small);
+            try self.e8(0xF2);
+            try self.e8(0x0F);
+            try self.e8(0x5C);
+            try self.e8(0xC1);
+            try self.e8(0xF2);
+            try self.e8(0x48);
+            try self.e8(0x0F);
+            try self.e8(0x2C);
+            try self.e8(0xC0);
+            try self.e8(0x48);
+            try self.e8(0xB9);
+            try self.e64(0x8000000000000000);
+            try self.e8(0x48);
+            try self.e8(0x09);
+            try self.e8(0xC8);
+            try self.jmpLabel(done);
+            try self.bind(small);
+            try self.e8(0xF2);
+            try self.e8(0x48);
+            try self.e8(0x0F);
+            try self.e8(0x2C);
+            try self.e8(0xC0);
+            try self.bind(done);
+        }
+        try self.pushFrom(0);
+    }
+    fn intToFloat(self: *Gen, src64: bool, unsigned: bool, dst64: bool) Error!void {
+        try self.popTo(0);
+        if (!src64) {
+            if (unsigned) {
+                try self.e8(0x89);
+                try self.e8(0xC0);
+            } else {
+                try self.e8(0x48);
+                try self.e8(0x63);
+                try self.e8(0xC0);
+            }
+        }
+        if (!unsigned or !src64) {
+            try self.ssePrefix(dst64);
+            try self.e8(0x48);
+            try self.e8(0x0F);
+            try self.e8(0x2A);
+            try self.e8(0xC0);
+        } else {
+            const small = try self.newLabel();
+            const done = try self.newLabel();
+            try self.e8(0x48);
+            try self.e8(0x85);
+            try self.e8(0xC0);
+            try self.jccLabel(0x88, small);
+            try self.e8(0x48);
+            try self.e8(0xD1);
+            try self.e8(0xE8);
+            try self.movqToXmm0();
+            try self.ssePrefix(dst64);
+            try self.e8(0x0F);
+            try self.e8(0x2A);
+            try self.e8(0xC0);
+            try self.ssePrefix(dst64);
+            try self.e8(0x0F);
+            try self.e8(0x58);
+            try self.e8(0xC0);
+            try self.jmpLabel(done);
+            try self.bind(small);
+            try self.ssePrefix(dst64);
+            try self.e8(0x48);
+            try self.e8(0x0F);
+            try self.e8(0x2A);
+            try self.e8(0xC0);
+            try self.bind(done);
+        }
+        try self.movqFromXmm0();
+        try self.pushFrom(0);
+    }
     fn walkSeq(self: *Gen, seq: []const Instr) Error!void {
         for (seq) |ins| {
             if (self.failed) return;
@@ -3848,6 +4104,121 @@ const Gen = struct {
             0xA6 => try self.floatCopysign(true),
             0xB6 => try self.floatConvert(false),
             0xBB => try self.floatConvert(true),
+            0x10, 0x12 => {
+                const ty = funcTypeOf(self.inst, ins.imm.u32v) catch {
+                    self.failed = true;
+                    return;
+                };
+                for (ty.params) |t| if (!numericType(t)) {
+                    self.failed = true;
+                    return;
+                };
+                for (ty.results) |t| if (!numericType(t)) {
+                    self.failed = true;
+                    return;
+                };
+                if (ins.op == 0x10) {
+                    try self.emitCall(ins.imm.u32v, std.math.maxInt(u32), ty.params.len, ty.results.len, false);
+                } else {
+                    self.failed = true;
+                }
+            },
+            0x11, 0x13 => {
+                const ci = ins.imm.call_indirect;
+                if (ci.type_idx >= self.inst.module.types.len) {
+                    self.failed = true;
+                    return;
+                }
+                const td = self.inst.module.types[ci.type_idx];
+                if (td.kind != .func) {
+                    self.failed = true;
+                    return;
+                }
+                const ft = td.kind.func;
+                for (ft.params) |t| if (!numericType(t)) {
+                    self.failed = true;
+                    return;
+                };
+                for (ft.results) |t| if (!numericType(t)) {
+                    self.failed = true;
+                    return;
+                };
+                if (ins.op == 0x11) {
+                    try self.emitCall(null, ci.type_idx, ft.params.len, ft.results.len, true);
+                } else {
+                    self.failed = true;
+                }
+            },
+            0xA7, 0xAD => {
+                try self.popTo(0);
+                try self.e8(0x89);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            0xAC => {
+                try self.popTo(0);
+                try self.e8(0x48);
+                try self.e8(0x63);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            0xA8 => try self.floatTrunc(false, false, false),
+            0xA9 => try self.floatTrunc(false, false, true),
+            0xAA => try self.floatTrunc(true, false, false),
+            0xAB => try self.floatTrunc(true, false, true),
+            0xAE => try self.floatTrunc(false, true, false),
+            0xAF => try self.floatTrunc(false, true, true),
+            0xB0 => try self.floatTrunc(true, true, false),
+            0xB1 => try self.floatTrunc(true, true, true),
+            0xB2 => try self.intToFloat(false, false, false),
+            0xB3 => try self.intToFloat(false, true, false),
+            0xB4 => try self.intToFloat(true, false, false),
+            0xB5 => try self.intToFloat(true, true, false),
+            0xB7 => try self.intToFloat(false, false, true),
+            0xB8 => try self.intToFloat(false, true, true),
+            0xB9 => try self.intToFloat(true, false, true),
+            0xBA => try self.intToFloat(true, true, true),
+            0xBC, 0xBD, 0xBE, 0xBF => {
+                try self.popTo(0);
+                try self.pushFrom(0);
+            },
+            0xC0 => {
+                try self.popTo(0);
+                try self.e8(0x0F);
+                try self.e8(0xBE);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            0xC1 => {
+                try self.popTo(0);
+                try self.e8(0x0F);
+                try self.e8(0xBF);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            0xC2 => {
+                try self.popTo(0);
+                try self.e8(0x48);
+                try self.e8(0x0F);
+                try self.e8(0xBE);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            0xC3 => {
+                try self.popTo(0);
+                try self.e8(0x48);
+                try self.e8(0x0F);
+                try self.e8(0xBF);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
+            0xC4 => {
+                try self.popTo(0);
+                try self.e8(0x48);
+                try self.e8(0x63);
+                try self.e8(0xC0);
+                try self.pushFrom(0);
+            },
             else => self.failed = true,
         }
     }
@@ -3915,8 +4286,8 @@ const Gen = struct {
         try self.e8(0xC3);
     }
 };
-const JitCompiled = struct { bytes: []u8, max_h: usize };
-fn compileJitInner(alloc: std.mem.Allocator, w: WasmFunc) !?JitCompiled {
+const JitCompiled = struct { bytes: []u8, max_h: usize, callbuf: usize };
+fn compileJitInner(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc) !?JitCompiled {
     for (w.ty.params) |t| {
         if (t != .i32 and t != .i64 and t != .f32 and t != .f64) return null;
     }
@@ -3926,10 +4297,11 @@ fn compileJitInner(alloc: std.mem.Allocator, w: WasmFunc) !?JitCompiled {
     for (w.locals) |t| {
         if (t != .i32 and t != .i64 and t != .f32 and t != .f64) return null;
     }
-    var g = Gen{ .alloc = alloc };
+    var g = Gen{ .alloc = alloc, .inst = inst };
     g.trap_oob = try g.newLabel();
     g.trap_div0 = try g.newLabel();
     g.trap_ovf = try g.newLabel();
+    g.trap_conv = try g.newLabel();
     g.epilogue = try g.newLabel();
     g.ok_label = try g.newLabel();
     try g.emitPrologue();
@@ -3948,13 +4320,17 @@ fn compileJitInner(alloc: std.mem.Allocator, w: WasmFunc) !?JitCompiled {
     try g.e8(0xB8);
     try g.e32(3);
     try g.jmpLabel(g.epilogue);
+    try g.bind(g.trap_conv);
+    try g.e8(0xB8);
+    try g.e32(4);
+    try g.jmpLabel(g.epilogue);
     try g.bind(g.ok_label);
     try g.e8(0x31);
     try g.e8(0xC0);
     try g.jmpLabel(g.epilogue);
     try g.bind(g.epilogue);
     try g.emitEpilogue();
-    return .{ .bytes = try g.code.toOwnedSlice(alloc), .max_h = g.max_h };
+    return .{ .bytes = try g.code.toOwnedSlice(alloc), .max_h = g.max_h, .callbuf = @max(g.max_nargs, g.max_nres) };
 }
 fn allocExec(bytes: []const u8) ?JitFn {
     const len: usize = (bytes.len + 4095) & ~@as(usize, 4095);
@@ -3973,13 +4349,69 @@ fn allocExec(bytes: []const u8) ?JitFn {
 }
 fn compileJit(alloc: std.mem.Allocator, inst: *Instance, idx: u32, w: WasmFunc) ?JitFn {
     if (!jitSupported()) return null;
-    const compiled = compileJitInner(alloc, w) catch return null;
+    const compiled = compileJitInner(alloc, inst, w) catch return null;
     if (compiled == null) return null;
     const c = compiled.?;
     inst.jit_stack[idx] = @intCast(c.max_h);
+    inst.jit_callbuf[idx] = @intCast(c.callbuf);
     return allocExec(c.bytes);
 }
+fn jitCallHelper(ctx: *JitCtx, inst: *Instance, idx: u32) callconv(.c) i32 {
+    const alloc = ctx.alloc;
+    if (inst.call_depth + inst.jit_depth > 10000) {
+        inst.trap_code = 5;
+        inst.trap_msg = "call stack exhausted";
+        return 5;
+    }
+    const ty = funcType(inst, idx) orelse {
+        inst.trap_code = 6;
+        inst.trap_msg = "unknown function";
+        return 6;
+    };
+    if (ctx.expect_type != std.math.maxInt(u32)) {
+        if (ctx.expect_type >= inst.module.types.len) {
+            inst.trap_code = 6;
+            inst.trap_msg = "unknown type";
+            return 6;
+        }
+        const td = inst.module.types[ctx.expect_type];
+        if (td.kind != .func or !funcTypeEql(td.kind.func, ty)) {
+            inst.trap_code = 6;
+            inst.trap_msg = "call_indirect type mismatch";
+            return 6;
+        }
+    }
+    const wargs = alloc.alloc(WVal, ty.params.len) catch return 6;
+    defer alloc.free(wargs);
+    for (ty.params, 0..) |pt, i| {
+        const slot = ctx.call_args[i];
+        wargs[i] = switch (pt) {
+            .i32 => WVal.i32v(@bitCast(@as(u32, @intCast(slot & 0xFFFFFFFF)))),
+            .i64 => WVal.i64v(@bitCast(slot)),
+            .f32 => WVal.f32v(@bitCast(@as(u32, @intCast(slot & 0xFFFFFFFF)))),
+            .f64 => WVal.f64v(@bitCast(slot)),
+            else => WVal.zero(pt),
+        };
+    }
+    const results = callFunc(alloc, inst, idx, wargs) catch {
+        if (inst.trap_code == 0) inst.trap_code = 6;
+        return @intCast(inst.trap_code);
+    };
+    defer alloc.free(results);
+    for (ty.results, 0..) |rt, i| {
+        ctx.call_results[i] = switch (rt) {
+            .i32 => @as(i64, results[i].toI32()),
+            .i64 => results[i].i,
+            .f32 => @bitCast(@as(u64, @as(u32, @bitCast(results[i].toF32())))),
+            .f64 => @bitCast(results[i].f),
+            else => 0,
+        };
+    }
+    return 0;
+}
 fn runJit(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc, jf: JitFn, idx: u32, args: []const WVal) Error![]WVal {
+    inst.jit_depth += 1;
+    defer inst.jit_depth -= 1;
     const nlocals = w.ty.params.len + w.locals.len;
     const locals = try alloc.alloc(i64, nlocals);
     defer alloc.free(locals);
@@ -4001,11 +4433,39 @@ fn runJit(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc, jf: JitFn, idx
     @memset(stack, 0);
     const mem_data: [*]u8 = if (inst.memories.len > 0) inst.memories[0].data.ptr else @ptrCast(locals.ptr);
     const mem_len: u64 = if (inst.memories.len > 0) @intCast(inst.memories[0].data.len) else 0;
-    var ctx = JitCtx{ .locals = locals.ptr, .stack = stack.ptr, .mem_data = mem_data, .mem_len = mem_len, .sp = 0 };
+    const cb: usize = @max(1, inst.jit_callbuf[idx]);
+    const call_args = try alloc.alloc(i64, cb);
+    defer alloc.free(call_args);
+    @memset(call_args, 0);
+    const call_results = try alloc.alloc(i64, cb);
+    defer alloc.free(call_results);
+    @memset(call_results, 0);
+    var ctx = JitCtx{ .locals = locals.ptr, .stack = stack.ptr, .mem_data = mem_data, .mem_len = mem_len, .sp = 0, .call_args = call_args.ptr, .call_results = call_results.ptr, .call_fn = &jitCallHelper, .inst = inst, .expect_type = 0, .alloc = alloc };
     const code = jf(&ctx);
-    if (code == 1) return trap(inst, "out of bounds memory access");
-    if (code == 2) return trap(inst, "integer divide by zero");
-    if (code == 3) return trap(inst, "integer overflow");
+    if (code == 1) {
+        inst.trap_code = 1;
+        return trap(inst, "out of bounds memory access");
+    }
+    if (code == 2) {
+        inst.trap_code = 2;
+        return trap(inst, "integer divide by zero");
+    }
+    if (code == 3) {
+        inst.trap_code = 3;
+        return trap(inst, "integer overflow");
+    }
+    if (code == 4) {
+        inst.trap_code = 4;
+        return trap(inst, "invalid conversion to integer");
+    }
+    if (code == 5) {
+        inst.trap_code = 5;
+        return trap(inst, "call stack exhausted");
+    }
+    if (code == 6) {
+        inst.trap_code = 6;
+        return trap(inst, inst.trap_msg);
+    }
     if (code != 0) return trap(inst, "wasm trap");
     const arity = w.ty.results.len;
     const results = try alloc.alloc(WVal, arity);
@@ -4085,6 +4545,8 @@ pub fn instantiate(alloc: std.mem.Allocator, module: *Module, imports: ImportVal
     @memset(inst.jit_counts, 0);
     inst.jit_stack = try alloc.alloc(u32, total_funcs);
     @memset(inst.jit_stack, 0);
+    inst.jit_callbuf = try alloc.alloc(u32, total_funcs);
+    @memset(inst.jit_callbuf, 0);
     for (module.globals, 0..) |gd, i| {
         const cell = globals[module.import_counts.globals + i];
         cell.val = try evalConstExpr(inst, gd.init);
@@ -4129,6 +4591,7 @@ pub fn instantiate(alloc: std.mem.Allocator, module: *Module, imports: ImportVal
     return inst;
 }
 pub fn callFunc(alloc: std.mem.Allocator, inst: *Instance, func_idx: u32, args: []const WVal) Error![]WVal {
+    inst.trap_code = 0;
     var cur_inst = inst;
     var cur_idx = func_idx;
     var cur_args: []const WVal = args;
@@ -5088,4 +5551,78 @@ test "wasm jit float" {
         try std.testing.expectEqual(@as(f64, 42.5), r[0].f);
     }
     try std.testing.expect(inst.jit_fns[5] != null);
+}
+test "wasm jit calls and conversions" {
+    if (!jitSupported()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        3,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 1, 0x7F, 1, 0x7C,
+        0x60, 1, 0x7C, 1, 0x7F,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 7, 0, 0, 0, 1, 2, 0, 0 });
+    try tSection(a, &bytes, 4, &.{ 1, 0x70, 0, 1 });
+    try tSection(a, &bytes, 9, &.{ 1, 0, 0x41, 0x00, 0x0B, 1, 0 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 7);
+    const bodies = [_][]const u8{
+        &.{ 0, 0x20, 0, 0x41, 0x02, 0x6C, 0x41, 0x01, 0x6A, 0x0B },
+        &.{ 0, 0x20, 0, 0x10, 0x00, 0x41, 0x0A, 0x6A, 0x0B },
+        &.{ 0, 0x20, 0, 0x41, 0x02, 0x48, 0x04, 0x7F, 0x20, 0, 0x05, 0x20, 0, 0x41, 0x01, 0x6B, 0x10, 0x02, 0x20, 0, 0x41, 0x02, 0x6B, 0x10, 0x02, 0x6A, 0x0B, 0x0B },
+        &.{ 0, 0x20, 0, 0xB7, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40, 0xA2, 0x0B },
+        &.{ 0, 0x20, 0, 0xAA, 0x0B },
+        &.{ 0, 0x20, 0, 0x41, 0x00, 0x11, 0x00, 0x00, 0x41, 0x01, 0x6A, 0x0B },
+        &.{ 0, 0x20, 0, 0x12, 0x00, 0x0B },
+    };
+    for (bodies) |bd| try tCodeFunc(&code, a, bd);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 0, &.{WVal.i32v(21)});
+        try std.testing.expectEqual(@as(i32, 43), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[0] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 1, &.{WVal.i32v(41)});
+        try std.testing.expectEqual(@as(i32, 93), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[1] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 2, &.{WVal.i32v(10)});
+        try std.testing.expectEqual(@as(i32, 55), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[2] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 3, &.{WVal.i32v(4)});
+        try std.testing.expectEqual(@as(f64, 10), r[0].f);
+    }
+    try std.testing.expect(inst.jit_fns[3] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 4, &.{WVal.f64v(3.7)});
+        try std.testing.expectEqual(@as(i32, 3), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[4] != null);
+    const neg = try callFunc(a, inst, 4, &.{WVal.f64v(-3.7)});
+    try std.testing.expectEqual(@as(i32, -3), neg[0].toI32());
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 4, &.{WVal.f64v(1e10)}));
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 4, &.{WVal.f64v(std.math.nan(f64))}));
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 5, &.{WVal.i32v(41)});
+        try std.testing.expectEqual(@as(i32, 84), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[5] != null);
+    for (0..10) |_| {
+        const r = try callFunc(a, inst, 6, &.{WVal.i32v(41)});
+        try std.testing.expectEqual(@as(i32, 83), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[6] == null);
 }
