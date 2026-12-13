@@ -25,7 +25,6 @@ jobs:
           tar -xzf "$HOME/work/src.tar.gz" -C "$HOME/work/repo" --strip-components=1
           ls "$HOME/work/repo"
       - name: Build Native Bionic Binary
-        working-directory: /root
         run: |
           cd "$HOME/work/repo"
           zig build -Doptimize=ReleaseFast
