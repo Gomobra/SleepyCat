@@ -4,7 +4,7 @@ jobs:
   build-bionic:
     runs-on: ubuntu-24.04-arm
     container:
-      image: termux/termux-docker:aarch64
+      image: termux/termux-docker:latest
       options: --user 1000:1000
     steps:
       - name: Install alat
