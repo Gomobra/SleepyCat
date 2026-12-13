@@ -18,8 +18,13 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     const run_step = b.step("run", "Run sleepycat");
     run_step.dependOn(&run.step);
+    const test_no_exec = b.option(bool, "test-no-exec", "Compile tests without running them") orelse false;
     const tests = b.addTest(.{ .root_module = mod });
-    const test_run = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&test_run.step);
+    if (test_no_exec) {
+        test_step.dependOn(&tests.step);
+    } else {
+        const test_run = b.addRunArtifact(tests);
+        test_step.dependOn(&test_run.step);
+    }
 }

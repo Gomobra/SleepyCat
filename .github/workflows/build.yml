@@ -32,3 +32,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-user
           qemu-aarch64 /tmp/sleepycat-aarch64 eval "40+2"
+      - name: Run aarch64 tests under qemu
+        run: |
+          zig build test -Dtest-no-exec=true -Dtarget=aarch64-linux-musl
+          qemu-aarch64 $(find .zig-cache -name test -type f | head -1)

@@ -21,14 +21,14 @@ pub const JitCtx = struct {
     sp: u64,
     call_args: [*]i64,
     call_results: [*]i64,
-    call_fn: *const fn (*JitCtx, *Instance, u32) callconv(.c) i32,
+    call_fn: *const fn (*JitCtx, *Instance, u32) callconv(.c) i64,
     inst: *Instance,
     expect_type: u32,
     alloc: std.mem.Allocator,
 };
-pub const JitFn = *const fn (*JitCtx) callconv(.c) i32;
+pub const JitFn = *const fn (*JitCtx) callconv(.c) i64;
 fn jitSupported() bool {
-    return builtin.cpu.arch == .x86_64 and (builtin.os.tag == .windows or builtin.os.tag == .linux);
+    return (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .windows or builtin.os.tag == .linux)) or (builtin.cpu.arch == .aarch64 and builtin.os.tag == .linux);
 }
 
 pub const WVal = struct {
@@ -5892,6 +5892,14 @@ fn allocExec(bytes: []const u8) ?JitFn {
 }
 fn compileJit(alloc: std.mem.Allocator, inst: *Instance, idx: u32, w: WasmFunc) ?JitFn {
     if (!jitSupported()) return null;
+    if (comptime builtin.cpu.arch == .aarch64) {
+        const compiled64 = compileA64Inner(alloc, inst, w) catch return null;
+        if (compiled64 == null) return null;
+        const c64 = compiled64.?;
+        inst.jit_stack[idx] = @intCast(c64.max_h);
+        inst.jit_callbuf[idx] = @intCast(c64.callbuf);
+        return allocExec(c64.bytes);
+    }
     const compiled = compileJitInner(alloc, inst, w) catch return null;
     if (compiled == null) return null;
     const c = compiled.?;
@@ -5899,7 +5907,7 @@ fn compileJit(alloc: std.mem.Allocator, inst: *Instance, idx: u32, w: WasmFunc) 
     inst.jit_callbuf[idx] = @intCast(c.callbuf);
     return allocExec(c.bytes);
 }
-fn jitCallHelper(ctx: *JitCtx, inst: *Instance, idx: u32) callconv(.c) i32 {
+fn jitCallHelper(ctx: *JitCtx, inst: *Instance, idx: u32) callconv(.c) i64 {
     const alloc = ctx.alloc;
     if (inst.call_depth + inst.jit_depth > 10000) {
         inst.trap_code = 5;
@@ -6058,6 +6066,648 @@ fn runJit(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc, jf: JitFn, idx
         }
     }
     return results;
+}
+const A64Block = struct { start_h: usize, params: usize, results: usize, is_loop: bool, start_label: usize, end_label: usize };
+const A64Gen = struct {
+    alloc: std.mem.Allocator,
+    inst: *Instance,
+    code: std.ArrayList(u8) = .empty,
+    labels: std.ArrayList(JitLabel) = .empty,
+    blocks: std.ArrayList(A64Block) = .empty,
+    cur_h: usize = 0,
+    max_h: usize = 0,
+    failed: bool = false,
+    trap_oob: usize = 0,
+    trap_div0: usize = 0,
+    trap_ovf: usize = 0,
+    epilogue: usize = 0,
+    max_nargs: usize = 0,
+    max_nres: usize = 0,
+
+    fn e32(self: *A64Gen, w: u32) Error!void {
+        var t: [4]u8 = undefined;
+        std.mem.writeInt(u32, &t, w, .little);
+        try self.code.appendSlice(self.alloc, &t);
+    }
+    fn newLabel(self: *A64Gen) Error!usize {
+        try self.labels.append(self.alloc, .{ .patches = .empty });
+        return self.labels.items.len - 1;
+    }
+    fn patchWord(self: *A64Gen, is26: bool, id: usize, pp: usize) Error!void {
+        if (self.labels.items[id].pos) |target| {
+            try self.writePatch(is26, pp, target);
+        } else {
+            try self.labels.items[id].patches.append(self.alloc, pp);
+        }
+    }
+    fn writePatch(self: *A64Gen, is26: bool, pp: usize, target: usize) Error!void {
+        const cur = std.mem.readInt(u32, self.code.items[pp..][0..4], .little);
+        const disp64: i64 = @divTrunc(@as(i64, @intCast(target)) - (@as(i64, @intCast(pp)) + 4), 4);
+        if (is26) {
+            if (disp64 < -(1 << 25) or disp64 >= (1 << 25)) {
+                self.failed = true;
+                return;
+            }
+            const masked: u32 = @bitCast(@as(i32, @intCast(disp64)));
+            std.mem.writeInt(u32, self.code.items[pp..][0..4], (cur & 0xFC000000) | (masked & 0x03FFFFFF), .little);
+        } else {
+            if (disp64 < -(1 << 18) or disp64 >= (1 << 18)) {
+                self.failed = true;
+                return;
+            }
+            const masked: u32 = @bitCast(@as(i32, @intCast(disp64)));
+            std.mem.writeInt(u32, self.code.items[pp..][0..4], (cur & 0xFFF0001F) | ((masked & 0x7FFFF) << 5), .little);
+        }
+    }
+    fn bind(self: *A64Gen, id: usize) Error!void {
+        const target = self.code.items.len;
+        self.labels.items[id].pos = target;
+        const patches = self.labels.items[id].patches.items;
+        for (patches) |pp| {
+            const cur = std.mem.readInt(u32, self.code.items[pp..][0..4], .little);
+            try self.writePatch((cur & 0xFC000000) == 0x14000000, pp, target);
+        }
+    }
+    fn jmpLabel(self: *A64Gen, id: usize) Error!void {
+        const pp = self.code.items.len;
+        try self.e32(0x14000000);
+        try self.patchWord(true, id, pp);
+    }
+    fn bcondLabel(self: *A64Gen, cond: u32, id: usize) Error!void {
+        const pp = self.code.items.len;
+        try self.e32(0x54000000 | cond);
+        try self.patchWord(false, id, pp);
+    }
+    fn cbLabel(self: *A64Gen, nonzero: bool, reg: u32, id: usize) Error!void {
+        const pp = self.code.items.len;
+        try self.e32((if (nonzero) @as(u32, 0xB5000000) else @as(u32, 0xB4000000)) | reg);
+        try self.patchWord(false, id, pp);
+    }
+    fn wAddReg(sf: bool, rd: u32, rn: u32, rm: u32) u32 {
+        return (if (sf) @as(u32, 0x8B000000) else @as(u32, 0x0B000000)) | (rm << 16) | (rn << 5) | rd;
+    }
+    fn wSubReg(sf: bool, rd: u32, rn: u32, rm: u32) u32 {
+        return (if (sf) @as(u32, 0xCB000000) else @as(u32, 0x4B000000)) | (rm << 16) | (rn << 5) | rd;
+    }
+    fn wMul(sf: bool, rd: u32, rn: u32, rm: u32) u32 {
+        return (if (sf) @as(u32, 0x9B000000) else @as(u32, 0x1B000000)) | (rm << 16) | (31 << 10) | (rn << 5) | rd;
+    }
+    fn wMsub(sf: bool, rd: u32, rn: u32, rm: u32, ra: u32) u32 {
+        return (if (sf) @as(u32, 0x9B000000) else @as(u32, 0x1B000000)) | (1 << 15) | (rm << 16) | (ra << 10) | (rn << 5) | rd;
+    }
+    fn wDiv(sf: bool, signed: bool, rd: u32, rn: u32, rm: u32) u32 {
+        return (if (sf) @as(u32, 0x9AC00000) else @as(u32, 0x1AC00000)) | (if (signed) @as(u32, 0xC00) else @as(u32, 0x800)) | (rm << 16) | (rn << 5) | rd;
+    }
+    fn wShiftVar(sf: bool, opc: u32, rd: u32, rn: u32, rm: u32) u32 {
+        return (if (sf) @as(u32, 0x9AC00000) else @as(u32, 0x1AC00000)) | (opc << 10) | (rm << 16) | (rn << 5) | rd;
+    }
+    fn wCmpReg(sf: bool, rn: u32, rm: u32) u32 {
+        return (if (sf) @as(u32, 0xEB000000) else @as(u32, 0x6B000000)) | (rm << 16) | (rn << 5) | 31;
+    }
+    fn movImm64(self: *A64Gen, rd: u32, v: u64) Error!void {
+        try self.e32(0xD2800000 | (@as(u32, @intCast(v & 0xFFFF)) << 5) | rd);
+        if ((v >> 16) & 0xFFFF != 0) try self.e32(0xF2A00000 | (@as(u32, @intCast((v >> 16) & 0xFFFF)) << 5) | rd);
+        if ((v >> 32) & 0xFFFF != 0) try self.e32(0xF2C00000 | (@as(u32, @intCast((v >> 32) & 0xFFFF)) << 5) | rd);
+        if ((v >> 48) & 0xFFFF != 0) try self.e32(0xF2E00000 | (@as(u32, @intCast((v >> 48) & 0xFFFF)) << 5) | rd);
+    }
+    fn movImm32(self: *A64Gen, rd: u32, v: u32) Error!void {
+        try self.e32(0x52800000 | ((v & 0xFFFF) << 5) | rd);
+        if ((v >> 16) & 0xFFFF != 0) try self.e32(0x72A00000 | (((v >> 16) & 0xFFFF) << 5) | rd);
+    }
+    fn addImm(self: *A64Gen, rd: u32, rn: u32, imm: u32) Error!void {
+        if (imm <= 4095) {
+            try self.e32(0x91000000 | (imm << 10) | (rn << 5) | rd);
+        } else {
+            try self.movImm64(27, imm);
+            try self.e32(wAddReg(true, rd, rn, 27));
+        }
+    }
+    fn subImm(self: *A64Gen, rd: u32, rn: u32, imm: u32) Error!void {
+        if (imm <= 4095) {
+            try self.e32(0xD1000000 | (imm << 10) | (rn << 5) | rd);
+        } else {
+            try self.movImm64(27, imm);
+            try self.e32(wSubReg(true, rd, rn, 27));
+        }
+    }
+    fn cmpImm(self: *A64Gen, rn: u32, imm: u32) Error!void {
+        if (imm <= 4095) {
+            try self.e32(0xF1000000 | (imm << 10) | (rn << 5) | 31);
+        } else {
+            try self.movImm64(27, imm);
+            try self.e32(wCmpReg(true, rn, 27));
+        }
+    }
+    fn addrSlot(self: *A64Gen, disp: i32) Error!void {
+        try self.e32(0x8B000000 | (22 << 16) | (3 << 10) | (19 << 5) | 24);
+        if (disp > 0) {
+            try self.addImm(24, 24, @intCast(disp));
+        } else if (disp < 0) {
+            try self.subImm(24, 24, @intCast(-@as(i64, disp)));
+        }
+    }
+    fn loadSlot(self: *A64Gen, reg: u32, disp: i32) Error!void {
+        try self.addrSlot(disp);
+        try self.e32(0xF9400000 | (24 << 5) | reg);
+    }
+    fn storeSlot(self: *A64Gen, reg: u32, disp: i32) Error!void {
+        try self.addrSlot(disp);
+        try self.e32(0xF9000000 | (24 << 5) | reg);
+    }
+    fn popTo(self: *A64Gen, reg: u32) Error!void {
+        try self.subImm(22, 22, 1);
+        try self.loadSlot(reg, 0);
+        self.cur_h -= 1;
+    }
+    fn pushFrom(self: *A64Gen, reg: u32) Error!void {
+        try self.storeSlot(reg, 0);
+        try self.addImm(22, 22, 1);
+        self.cur_h += 1;
+        if (self.cur_h > self.max_h) self.max_h = self.cur_h;
+    }
+    fn loadLocal(self: *A64Gen, reg: u32, idx: u32) Error!void {
+        const off: u32 = idx * 8;
+        if (off <= 32760) {
+            try self.e32(0xF9400000 | ((off / 8) << 10) | (20 << 5) | reg);
+        } else {
+            try self.movImm64(24, off);
+            try self.e32(wAddReg(true, 24, 20, 24));
+            try self.e32(0xF9400000 | (24 << 5) | reg);
+        }
+    }
+    fn storeLocal(self: *A64Gen, reg: u32, idx: u32) Error!void {
+        const off: u32 = idx * 8;
+        if (off <= 32760) {
+            try self.e32(0xF9000000 | ((off / 8) << 10) | (20 << 5) | reg);
+        } else {
+            try self.movImm64(24, off);
+            try self.e32(wAddReg(true, 24, 20, 24));
+            try self.e32(0xF9000000 | (24 << 5) | reg);
+        }
+    }
+    fn emitBr(self: *A64Gen, depth: u32) Error!void {
+        const t = self.blocks.items[self.blocks.items.len - 1 - depth];
+        const k = if (t.is_loop) t.params else t.results;
+        if (k > self.cur_h) {
+            self.failed = true;
+            return;
+        }
+        const dest_h = if (t.is_loop) t.start_h else t.start_h - t.params;
+        for (0..k) |i| {
+            try self.loadSlot(23, @intCast((@as(i64, @intCast(i)) - @as(i64, @intCast(k))) * 8));
+            try self.storeSlot(23, @intCast((dest_h + i) * 8));
+        }
+        try self.movImm64(22, @intCast(dest_h + k));
+        self.cur_h = dest_h + k;
+        try self.jmpLabel(if (t.is_loop) t.start_label else t.end_label);
+    }
+    fn divOp(self: *A64Gen, sf: bool, signed: bool, is_rem: bool) Error!void {
+        try self.popTo(24);
+        try self.popTo(23);
+        try self.cbLabel(false, 24, self.trap_div0);
+        var doneL: usize = 0;
+        if (signed) {
+            const okL = try self.newLabel();
+            if (sf) {
+                try self.movImm64(27, 0x8000000000000000);
+            } else {
+                try self.movImm32(27, 0x80000000);
+            }
+            try self.e32(wCmpReg(sf, 23, 27));
+            try self.bcondLabel(1, okL);
+            if (sf) {
+                try self.e32(0x92800000 | 27);
+            } else {
+                try self.e32(0x52800000 | (1 << 5) | 27);
+                try self.e32(wSubReg(false, 27, 31, 27));
+            }
+            try self.e32(wCmpReg(sf, 24, 27));
+            try self.bcondLabel(1, okL);
+            if (is_rem) {
+                doneL = try self.newLabel();
+                try self.e32(0xAA000000 | (31 << 16) | (31 << 5) | 23);
+                try self.movImm64(27, 0);
+                try self.jmpLabel(doneL);
+            } else {
+                try self.jmpLabel(self.trap_ovf);
+            }
+            try self.bind(okL);
+        }
+        if (is_rem) {
+            try self.e32(0xAA000000 | (23 << 16) | (31 << 5) | 27);
+            try self.e32(wDiv(sf, signed, 23, 23, 24));
+            try self.e32(wMsub(sf, 23, 27, 24, 23));
+        } else {
+            try self.e32(wDiv(sf, signed, 23, 23, 24));
+        }
+        if (doneL != 0) try self.bind(doneL);
+        try self.pushFrom(23);
+    }
+    fn emitCallA64(self: *A64Gen, direct_idx: ?u32, expect_type: u32, nargs: usize, nres: usize, index_on_top: bool) Error!void {
+        if (nargs > self.max_nargs) self.max_nargs = nargs;
+        if (nres > self.max_nres) self.max_nres = nres;
+        if (nargs > 512 or nres > 512) {
+            self.failed = true;
+            return;
+        }
+        const base_disp: i64 = if (index_on_top) -1 else 0;
+        if (nargs > 0) {
+            try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "call_args") / 8) << 10) | (21 << 5) | 24);
+            for (0..nargs) |i| {
+                try self.loadSlot(23, @intCast((@as(i64, @intCast(i)) - @as(i64, @intCast(nargs)) + base_disp) * 8));
+                try self.e32(0xF9000000 | (@as(u32, @intCast(i)) << 10) | (24 << 5) | 23);
+            }
+        }
+        if (index_on_top) try self.popTo(23);
+        try self.subImm(22, 22, @intCast(nargs));
+        self.cur_h -= nargs;
+        try self.movImm64(24, expect_type);
+        try self.e32(0xF9000000 | ((@offsetOf(JitCtx, "expect_type") / 8) << 10) | (21 << 5) | 24);
+        try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "inst") / 8) << 10) | (21 << 5) | 1);
+        if (direct_idx) |di| {
+            try self.movImm64(2, di);
+        } else {
+            try self.e32(0xAA000000 | (23 << 16) | (31 << 5) | 2);
+        }
+        try self.e32(0xAA000000 | (21 << 16) | (31 << 5) | 0);
+        try self.subImm(31, 31, 8);
+        try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "call_fn") / 8) << 10) | (21 << 5) | 27);
+        try self.e32(0xD63F0000 | (27 << 5));
+        try self.addImm(31, 31, 8);
+        const okL = try self.newLabel();
+        try self.cbLabel(false, 0, okL);
+        try self.jmpLabel(self.epilogue);
+        try self.bind(okL);
+        if (nres > 0) {
+            try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "call_results") / 8) << 10) | (21 << 5) | 24);
+            for (0..nres) |i| {
+                try self.e32(0xF9400000 | (@as(u32, @intCast(i)) << 10) | (24 << 5) | 23);
+                try self.pushFrom(23);
+            }
+        }
+    }
+    fn walkSeq(self: *A64Gen, seq: []const Instr) Error!void {
+        for (seq) |ins| {
+            if (self.failed) return;
+            try self.walkInstr(ins);
+        }
+    }
+    fn walkInstr(self: *A64Gen, ins: Instr) Error!void {
+        const cmpccs = [_]u32{ 0, 1, 10, 2, 13, 9, 12, 8, 11, 3 };
+        switch (ins.op) {
+            0x00 => try self.jmpLabel(self.trap_oob),
+            0x02, 0x03 => {
+                const is_loop = ins.op == 0x03;
+                const sig = ins.imm.block;
+                if (sig.params > self.cur_h) {
+                    self.failed = true;
+                    return;
+                }
+                const start_label = try self.newLabel();
+                const end_label = try self.newLabel();
+                if (is_loop) try self.bind(start_label);
+                try self.blocks.append(self.alloc, .{ .start_h = self.cur_h, .params = sig.params, .results = sig.results, .is_loop = is_loop, .start_label = start_label, .end_label = end_label });
+                try self.walkSeq(ins.body);
+                const bc = self.blocks.pop().?;
+                try self.bind(end_label);
+                self.cur_h = bc.start_h - bc.params + bc.results;
+            },
+            0x04 => {
+                const sig = ins.imm.block;
+                if (sig.params > self.cur_h) {
+                    self.failed = true;
+                    return;
+                }
+                const else_label = try self.newLabel();
+                const end_label = try self.newLabel();
+                try self.popTo(23);
+                try self.cmpImm(23, 0);
+                try self.bcondLabel(0, else_label);
+                const entry_h = self.cur_h;
+                try self.blocks.append(self.alloc, .{ .start_h = entry_h, .params = sig.params, .results = sig.results, .is_loop = false, .start_label = else_label, .end_label = end_label });
+                try self.walkSeq(ins.body);
+                _ = self.blocks.pop();
+                try self.jmpLabel(end_label);
+                try self.bind(else_label);
+                self.cur_h = entry_h;
+                try self.blocks.append(self.alloc, .{ .start_h = entry_h, .params = sig.params, .results = sig.results, .is_loop = false, .start_label = else_label, .end_label = end_label });
+                try self.walkSeq(ins.else_body);
+                _ = self.blocks.pop();
+                try self.bind(end_label);
+                self.cur_h = entry_h - sig.params + sig.results;
+            },
+            0x0C => {
+                if (ins.imm.u32v >= self.blocks.items.len) {
+                    self.failed = true;
+                    return;
+                }
+                try self.emitBr(ins.imm.u32v);
+            },
+            0x0D => {
+                if (ins.imm.u32v >= self.blocks.items.len) {
+                    self.failed = true;
+                    return;
+                }
+                try self.popTo(23);
+                const skip = try self.newLabel();
+                try self.cbLabel(false, 23, skip);
+                const saved_h = self.cur_h;
+                try self.emitBr(ins.imm.u32v);
+                try self.bind(skip);
+                self.cur_h = saved_h;
+            },
+            0x0F => try self.jmpLabel(self.epilogue),
+            0x1A => {
+                try self.subImm(22, 22, 1);
+                self.cur_h -= 1;
+            },
+            0x1B, 0x1C => {
+                try self.popTo(24);
+                try self.popTo(23);
+                try self.popTo(27);
+                try self.cmpImm(24, 0);
+                try self.e32(0x9A800000 | (23 << 16) | (1 << 12) | (27 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x20 => {
+                try self.loadLocal(23, ins.imm.u32v);
+                try self.pushFrom(23);
+            },
+            0x21 => {
+                try self.popTo(23);
+                try self.storeLocal(23, ins.imm.u32v);
+            },
+            0x22 => {
+                try self.loadSlot(23, -8);
+                try self.storeLocal(23, ins.imm.u32v);
+            },
+            0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35 => {
+                const sz: usize = switch (ins.op) {
+                    0x28 => 4,
+                    0x29 => 8,
+                    0x2C, 0x2D, 0x30, 0x31 => 1,
+                    0x2E, 0x2F, 0x32, 0x33 => 2,
+                    else => 4,
+                };
+                const sign = ins.op == 0x2C or ins.op == 0x2E or ins.op == 0x30 or ins.op == 0x32 or ins.op == 0x34;
+                try self.genLoadA(ins, sz, sign);
+            },
+            0x36, 0x37, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E => {
+                const sz: usize = switch (ins.op) {
+                    0x36 => 4,
+                    0x37 => 8,
+                    0x3A, 0x3C => 1,
+                    else => 2,
+                };
+                try self.genStoreA(ins, sz);
+            },
+            0x41 => {
+                try self.movImm32(23, @bitCast(ins.imm.i32v));
+                try self.pushFrom(23);
+            },
+            0x42 => {
+                try self.movImm64(23, @bitCast(ins.imm.i64v));
+                try self.pushFrom(23);
+            },
+            0x45 => {
+                try self.popTo(23);
+                try self.cmpImm(23, 0);
+                try self.e32(0x9A800400 | (31 << 16) | (1 << 12) | (31 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x46...0x4F => {
+                try self.popTo(24);
+                try self.popTo(23);
+                try self.e32(wCmpReg(false, 23, 24));
+                try self.e32(0x9A800400 | (31 << 16) | (cmpccs[ins.op - 0x46] << 12) | (31 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x50 => {
+                try self.popTo(23);
+                try self.cmpImm(23, 0);
+                try self.e32(0x9A800400 | (31 << 16) | (1 << 12) | (31 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x51...0x5A => {
+                try self.popTo(24);
+                try self.popTo(23);
+                try self.e32(wCmpReg(true, 23, 24));
+                try self.e32(0x9A800400 | (31 << 16) | (cmpccs[ins.op - 0x51] << 12) | (31 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x67, 0x79 => {
+                try self.popTo(23);
+                try self.e32((if (ins.op == 0x79) @as(u32, 0xDAC01000) else @as(u32, 0x5AC01000)) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x68, 0x7A => {
+                try self.popTo(23);
+                try self.e32((if (ins.op == 0x7A) @as(u32, 0xDAC00000) else @as(u32, 0x5AC00000)) | (23 << 5) | 23);
+                try self.e32((if (ins.op == 0x7A) @as(u32, 0xDAC01000) else @as(u32, 0x5AC01000)) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x6A...0x78 => {
+                const kind = ins.op - 0x6A;
+                try self.binopA(false, kind);
+            },
+            0x7C...0x8A => {
+                const kind = ins.op - 0x7C;
+                try self.binopA(true, kind);
+            },
+            0xA7, 0xAD => {
+                try self.popTo(23);
+                try self.e32(0x2A000000 | (23 << 16) | (31 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xAC => {
+                try self.popTo(23);
+                try self.e32(0x93400000 | (31 << 10) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xC0 => {
+                try self.popTo(23);
+                try self.e32(0x13000000 | (7 << 10) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xC1 => {
+                try self.popTo(23);
+                try self.e32(0x13000000 | (15 << 10) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xC2 => {
+                try self.popTo(23);
+                try self.e32(0x93400000 | (7 << 10) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xC3 => {
+                try self.popTo(23);
+                try self.e32(0x93400000 | (15 << 10) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0xC4 => {
+                try self.popTo(23);
+                try self.e32(0x93400000 | (31 << 10) | (23 << 5) | 23);
+                try self.pushFrom(23);
+            },
+            0x10 => {
+                const ty = funcTypeOf(self.inst, ins.imm.u32v) catch {
+                    self.failed = true;
+                    return;
+                };
+                for (ty.params) |t| if (t != .i32 and t != .i64) {
+                    self.failed = true;
+                    return;
+                };
+                for (ty.results) |t| if (t != .i32 and t != .i64) {
+                    self.failed = true;
+                    return;
+                };
+                try self.emitCallA64(ins.imm.u32v, std.math.maxInt(u32), ty.params.len, ty.results.len, false);
+            },
+            0x11 => {
+                const ci = ins.imm.call_indirect;
+                if (ci.type_idx >= self.inst.module.types.len) {
+                    self.failed = true;
+                    return;
+                }
+                const td = self.inst.module.types[ci.type_idx];
+                if (td.kind != .func) {
+                    self.failed = true;
+                    return;
+                }
+                const ft = td.kind.func;
+                for (ft.params) |t| if (t != .i32 and t != .i64) {
+                    self.failed = true;
+                    return;
+                };
+                for (ft.results) |t| if (t != .i32 and t != .i64) {
+                    self.failed = true;
+                    return;
+                };
+                try self.emitCallA64(null, ci.type_idx, ft.params.len, ft.results.len, true);
+            },
+            else => self.failed = true,
+        }
+    }
+    fn binopA(self: *A64Gen, sf: bool, kind: u16) Error!void {
+        if (kind >= 3 and kind <= 6) {
+            try self.divOp(sf, kind == 3 or kind == 5, kind == 5 or kind == 6);
+            return;
+        }
+        try self.popTo(24);
+        try self.popTo(23);
+        switch (kind) {
+            0 => try self.e32(wAddReg(sf, 23, 23, 24)),
+            1 => try self.e32(wSubReg(sf, 23, 23, 24)),
+            2 => try self.e32(wMul(sf, 23, 23, 24)),
+            7 => try self.e32((if (sf) @as(u32, 0x8A000000) else @as(u32, 0x0A000000)) | (24 << 16) | (23 << 5) | 23),
+            8 => try self.e32((if (sf) @as(u32, 0xAA000000) else @as(u32, 0x2A000000)) | (24 << 16) | (23 << 5) | 23),
+            9 => try self.e32((if (sf) @as(u32, 0xCA000000) else @as(u32, 0x4A000000)) | (24 << 16) | (23 << 5) | 23),
+            10 => try self.e32(wShiftVar(sf, 8, 23, 23, 24)),
+            11 => try self.e32(wShiftVar(sf, 10, 23, 23, 24)),
+            12 => try self.e32(wShiftVar(sf, 9, 23, 23, 24)),
+            else => self.failed = true,
+        }
+        try self.pushFrom(23);
+    }
+    fn genLoadA(self: *A64Gen, ins: Instr, sz: usize, sign: bool) Error!void {
+        const ma = ins.imm.memarg;
+        if (ma.mem_idx != 0 or ma.offset > 0x7FFFFFFF) {
+            self.failed = true;
+            return;
+        }
+        try self.popTo(23);
+        if (ma.offset != 0) try self.addImm(23, 23, @intCast(ma.offset));
+        try self.addImm(24, 23, @intCast(sz));
+        try self.e32(wCmpReg(true, 24, 26));
+        try self.bcondLabel(2, self.trap_oob);
+        try self.e32(wAddReg(true, 23, 25, 23));
+        const base: u32 = switch (sz) {
+            8 => 0xF9400000,
+            4 => if (sign) @as(u32, 0xB9800000) else @as(u32, 0xB9400000),
+            2 => if (sign) @as(u32, 0x79800000) else @as(u32, 0x79400000),
+            else => if (sign) @as(u32, 0x39800000) else @as(u32, 0x39400000),
+        };
+        try self.e32(base | (23 << 5) | 23);
+        try self.pushFrom(23);
+    }
+    fn genStoreA(self: *A64Gen, ins: Instr, sz: usize) Error!void {
+        const ma = ins.imm.memarg;
+        if (ma.mem_idx != 0 or ma.offset > 0x7FFFFFFF) {
+            self.failed = true;
+            return;
+        }
+        try self.popTo(24);
+        try self.popTo(23);
+        if (ma.offset != 0) try self.addImm(23, 23, @intCast(ma.offset));
+        try self.addImm(27, 23, @intCast(sz));
+        try self.e32(wCmpReg(true, 27, 26));
+        try self.bcondLabel(2, self.trap_oob);
+        try self.e32(wAddReg(true, 23, 25, 23));
+        const base: u32 = switch (sz) {
+            8 => 0xF9000000,
+            4 => 0xB9000000,
+            2 => 0x79000000,
+            else => 0x39000000,
+        };
+        try self.e32(base | (23 << 5) | 24);
+    }
+    fn emitPrologue(self: *A64Gen) Error!void {
+        try self.subImm(31, 31, 80);
+        const save_regs = [_]u32{ 29, 30, 19, 20, 21, 22, 23, 24, 25, 26 };
+        for (save_regs, 0..) |r, i| {
+            try self.e32(0xF9000000 | (@as(u32, @intCast(i)) << 10) | (31 << 5) | r);
+        }
+        try self.e32(0xAA000000 | (31 << 5) | 21);
+        try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "stack") / 8) << 10) | (21 << 5) | 19);
+        try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "locals") / 8) << 10) | (21 << 5) | 20);
+        try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "mem_data") / 8) << 10) | (21 << 5) | 25);
+        try self.e32(0xF9400000 | ((@offsetOf(JitCtx, "mem_len") / 8) << 10) | (21 << 5) | 26);
+        try self.e32(0xAA000000 | (31 << 16) | (31 << 5) | 22);
+        try self.e32(0xAA000000 | (31 << 16) | (31 << 5) | 0);
+    }
+    fn emitEpilogue(self: *A64Gen) Error!void {
+        try self.e32(0xF9000000 | ((@offsetOf(JitCtx, "sp") / 8) << 10) | (21 << 5) | 22);
+        const save_regs = [_]u32{ 29, 30, 19, 20, 21, 22, 23, 24, 25, 26 };
+        for (save_regs, 0..) |r, i| {
+            try self.e32(0xF9400000 | (@as(u32, @intCast(i)) << 10) | (31 << 5) | r);
+        }
+        try self.addImm(31, 31, 80);
+        try self.e32(0xD65F03C0);
+    }
+};
+const JitCompiledA64 = struct { bytes: []u8, max_h: usize, callbuf: usize };
+fn compileA64Inner(alloc: std.mem.Allocator, inst: *Instance, w: WasmFunc) !?JitCompiledA64 {
+    for (w.ty.params) |t| {
+        if (t != .i32 and t != .i64) return null;
+    }
+    for (w.ty.results) |t| {
+        if (t != .i32 and t != .i64) return null;
+    }
+    for (w.locals) |t| {
+        if (t != .i32 and t != .i64) return null;
+    }
+    var g = A64Gen{ .alloc = alloc, .inst = inst };
+    g.trap_oob = try g.newLabel();
+    g.trap_div0 = try g.newLabel();
+    g.trap_ovf = try g.newLabel();
+    g.epilogue = try g.newLabel();
+    try g.emitPrologue();
+    try g.walkSeq(w.body);
+    if (g.failed) return null;
+    try g.jmpLabel(g.epilogue);
+    try g.bind(g.trap_oob);
+    try g.e32(0xD2800000 | (1 << 5) | 0);
+    try g.jmpLabel(g.epilogue);
+    try g.bind(g.trap_div0);
+    try g.e32(0xD2800000 | (2 << 5) | 0);
+    try g.jmpLabel(g.epilogue);
+    try g.bind(g.trap_ovf);
+    try g.e32(0xD2800000 | (3 << 5) | 0);
+    try g.jmpLabel(g.epilogue);
+    try g.bind(g.epilogue);
+    try g.emitEpilogue();
+    return .{ .bytes = try g.code.toOwnedSlice(alloc), .max_h = g.max_h, .callbuf = @max(g.max_nargs, g.max_nres) };
 }
 fn popU64(f: *Frame) Error!u64 {
     return (try pop(f)).toU64();
@@ -7376,4 +8026,48 @@ test "wasm jit simd2" {
         try std.testing.expectEqualSlices(u8, &tI64Lanes(.{ -4, 25 }), &r[0].v);
     }
     try std.testing.expect(inst.jit_fns[8] != null);
+}
+test "wasm jit aarch64 numeric" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes = try tModule(a);
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(a);
+    try p.appendSlice(a, &.{
+        2,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7F,
+    });
+    try tSection(a, &bytes, 1, p.items);
+    try tSection(a, &bytes, 3, &.{ 3, 0, 1, 0 });
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(a);
+    try code.append(a, 3);
+    const bodies = [_][]const u8{
+        &.{ 1, 1, 0x7F, 0x02, 0x40, 0x03, 0x40, 0x20, 0, 0x45, 0x0D, 0x01, 0x20, 1, 0x20, 0, 0x6A, 0x21, 1, 0x20, 0, 0x41, 0x01, 0x6B, 0x21, 0, 0x0C, 0x00, 0x0B, 0x0B, 0x20, 1, 0x0B },
+        &.{ 0, 0x20, 0, 0x20, 1, 0x6D, 0x0B },
+        &.{ 0, 0x20, 0, 0x10, 0x00, 0x41, 0x0A, 0x6A, 0x0B },
+    };
+    for (bodies) |bd| try tCodeFunc(&code, a, bd);
+    try tSection(a, &bytes, 10, code.items);
+    const mod = try parseModule(a, bytes.items);
+    const inst = try instantiate(a, mod, .{});
+    for (0..20) |_| {
+        const r = try callFunc(a, inst, 0, &.{WVal.i32v(100)});
+        try std.testing.expectEqual(@as(i32, 5050), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[0] != null);
+    for (0..12) |_| {
+        const r = try callFunc(a, inst, 1, &.{ WVal.i32v(100), WVal.i32v(7) });
+        try std.testing.expectEqual(@as(i32, 14), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[1] != null);
+    try std.testing.expectError(error.Trap, callFunc(a, inst, 1, &.{ WVal.i32v(1), WVal.i32v(0) }));
+    for (0..12) |_| {
+        const r = try callFunc(a, inst, 2, &.{WVal.i32v(100)});
+        try std.testing.expectEqual(@as(i32, 5060), r[0].toI32());
+    }
+    try std.testing.expect(inst.jit_fns[2] != null);
 }
