@@ -2,10 +2,6 @@ name: Build Native in Termux Bionic
 on: [push, workflow_dispatch]
 jobs:
   build-bionic:
-    permissions:
-      contents: write
-      issues: write
-      checks: write
     runs-on: ubuntu-24.04-arm
     container:
       image: termux/termux-docker:aarch64
@@ -14,7 +10,7 @@ jobs:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y git curl xz-utils python
+          pkg install -y curl xz-utils
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -32,45 +28,6 @@ jobs:
           ls "$W/repo"
       - name: Build Native Bionic Binary
         run: |
-          set +e
-          W=/data/data/com.termux/files/usr/work
-          cd "$W/repo"
-          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast >"$W/build.log" 2>&1
-          echo "zig build rc=$?"
-          zig version
-          ls -la .zig-cache 2>&1 | head -5
-          python3 - "$W/build.log" <<'PYEOF'
-          import json, os, sys, urllib.request
-          log = open(sys.argv[1], encoding="utf-8", errors="replace").read()[-6000:]
-          payload = json.dumps({"title": f"termux-build-log run {os.environ.get('GITHUB_RUN_ID','?')}", "body": "```\n" + log + "\n```"}).encode()
-          req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/issues", data=payload, headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"}, method="POST")
-          try:
-              with urllib.request.urlopen(req) as r:
-                  print("issue created", r.status)
-          except Exception as e:
-              print("issue create failed", e)
-          try:
-              h = {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"}
-              repo = os.environ["GITHUB_REPOSITORY"]
-              rid = os.environ["GITHUB_RUN_ID"]
-              with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{rid}/jobs", headers=h)) as r:
-                  jobs = json.load(r)["jobs"]
-              job = [j for j in jobs if j["status"] == "in_progress" and j["name"] == "build-bionic"][0]
-              ann = json.dumps({"output": {"title": "termux build log", "summary": "zig build output", "annotations": [{"path": ".github/workflows/termux-bionic.yml", "start_line": 1, "end_line": 1, "annotation_level": "failure", "title": "termux build log", "message": log}]}}).encode()
-              req2 = urllib.request.Request(f"https://api.github.com/repos/{repo}/check-runs/{job['id']}/annotations", data=ann, headers=h, method="POST")
-              with urllib.request.urlopen(req2) as r:
-                  print("annotation created", r.status)
-          except Exception as e:
-              print("annotation failed", e)
-          PYEOF
-          cat "$W/build.log"
-          {
-            mkdir -p "$W/logrepo"
-            cd "$W/logrepo"
-            git init -q
-            cp "$W/build.log" build.log
-            git add build.log
-            git -c user.email=ci@example.com -c user.name=ci commit -qm "termux build log $GITHUB_RUN_ID"
-            git push "https://x-access-token:$GITHUB_TOKEN@github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/termux-log-$GITHUB_RUN_ID"
-          } || true
-          exit 1
+          cd /data/data/com.termux/files/usr/work/repo
+          zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
+          zig-out/bin/sleepycat eval "40+2"
