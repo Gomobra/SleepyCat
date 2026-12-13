@@ -12,10 +12,10 @@ jobs:
           set -x
           pkg update -y
           pkg install -y git zig curl
-          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o /tmp/src.tar.gz
-          mkdir -p /tmp/repo
-          tar -xzf /tmp/src.tar.gz -C /tmp/repo --strip-components=1
-          cd /tmp/repo
+          mkdir -p /tmp "$HOME/work/repo"
+          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$HOME/work/src.tar.gz"
+          tar -xzf "$HOME/work/src.tar.gz" -C "$HOME/work/repo" --strip-components=1
+          cd "$HOME/work/repo"
           zig version
           zig build -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
