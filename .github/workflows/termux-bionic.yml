@@ -52,6 +52,13 @@ jobs:
           if [ -e /system/lib64/libc.so ]; then cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>/dev/null || true; fi
           rm -f "/data/data/com.termux/files/usr/lib/libm.so" 2>/dev/null || true
           ln -sf libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
+          S="$W/sysroot"
+          mkdir -p "$S/usr/lib/aarch64-linux-android/33"
+          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libc.so" 2>/dev/null || true
+          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>/dev/null || true
+          cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
+          ln -sfn /data/data/com.termux/files/usr/include "$S/usr/include"
+          ls "$S/usr/lib/aarch64-linux-android/33" 2>&1 | sed 's/^/::warning::SYSROOT /' || true
           ls -l /data/data/com.termux/files/usr/lib/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::LIBC /' || true
           zig version
       - name: Build Native Bionic (pkg zig)
@@ -69,7 +76,7 @@ jobs:
             *) exit 21 ;;
           esac
           rc=0
-          zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
+          zig build --sysroot "$W/sysroot" -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
           cat "$W/native.log"
           grep -m1 "error:" "$W/native.log" | sed 's/^/::error::/' || true
           grep -E -m1 "^[^ ].*\.zig:[0-9]+:[0-9]+: error:" "$W/native.log" | sed 's/^/::warning::LOC /' || true
