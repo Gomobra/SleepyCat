@@ -10,20 +10,18 @@ jobs:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y curl xz-utils ndk-sysroot
+          pkg install -y git curl xz-utils zig ndk-sysroot
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
           tar -xf "$W/zig.tar.xz" -C "$W"
-          ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
-          mkdir -p /system/bin /usr/local/bin /usr/bin 2>/dev/null || true
+          mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
-          cp /data/data/com.termux/files/usr/bin/getprop /usr/bin/getprop 2>/dev/null || true
           zig version
       - name: Unduh sumber
         run: |
@@ -34,8 +32,19 @@ jobs:
           ls "$W/repo"
       - name: Build Native Bionic Binary
         run: |
-          cd /data/data/com.termux/files/usr/work/repo
-          export ZIG_GLOBAL_CACHE_DIR=/data/data/com.termux/files/usr/work/zig-global-cache
-          export ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache"
-          zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
+          W=/data/data/com.termux/files/usr/work
+          cd "$W/repo"
+          export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
+          export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
+          echo "=== pkg zig (native bionic attempt) ==="
+          zig version
+          rc=0
+          zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
+          cat "$W/native.log"
+          if [ $rc -ne 0 ]; then
+            echo "=== native gagal rc=$rc, fallback musl tarball ==="
+            ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
+            zig version
+            zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
+          fi
           zig-out/bin/sleepycat eval "40+2"
