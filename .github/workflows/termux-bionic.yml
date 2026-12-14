@@ -50,10 +50,8 @@ jobs:
             fi
           done
           if [ -e /system/lib64/libc.so ]; then cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>/dev/null || true; fi
-          for l in libm.so libdl.so libpthread.so librt.so; do
-            rm -f "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true
-            ln -sf libc.so "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true
-          done
+          rm -f "/data/data/com.termux/files/usr/lib/libm.so" 2>/dev/null || true
+          ln -sf libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           ls -l /data/data/com.termux/files/usr/lib/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::LIBC /' || true
           zig version
       - name: Build Native Bionic (pkg zig)
