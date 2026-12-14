@@ -14,7 +14,7 @@ jobs:
         run: |
           pkg update -y
           pkg install -y git curl xz-utils
-          pkg install -y zig ndk-sysroot clang || echo "WARN pkg zig/ndk-sysroot/clang gagal"
+          pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -26,6 +26,18 @@ jobs:
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
+          cat > /data/data/com.termux/files/usr/bin/cc <<'CCEOF'
+          #!/data/data/com.termux/files/usr/bin/sh
+          P=/data/data/com.termux/files/usr
+          for a in "$@"; do
+            case "$a" in
+              -print-file-name=*) echo "$P/lib/${a#-print-file-name=}"; exit 0 ;;
+            esac
+          done
+          printf '#include <...> search starts here:\n %s/include\nEnd of search list.\n' "$P" >&2
+          exit 0
+          CCEOF
+          chmod +x /data/data/com.termux/files/usr/bin/cc
       - name: Unduh sumber
         run: |
           W=/data/data/com.termux/files/usr/work
