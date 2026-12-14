@@ -2,100 +2,40 @@ name: Build Native in Termux Bionic
 on: [push, workflow_dispatch]
 jobs:
   build-bionic:
-    permissions:
-      contents: read
-      statuses: write
     runs-on: ubuntu-24.04-arm
     container:
-      image: termux/termux-docker:latest
+      image: termux/termux-docker:aarch64
       options: --user 1000:1000
     steps:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y git curl xz-utils
-          pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
-          W=/data/data/com.termux/files/usr/work
-          mkdir -p "$W"
-          git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
-          grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::warning::GIT /' || true
-          if [ -f "$W/src.tar.gz" ]; then tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1; fi
-          ls "$W/repo"
+          pkg install -y curl xz-utils ndk-sysroot
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
-          curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
           tar -xf "$W/zig.tar.xz" -C "$W"
+          ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
-          mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
+          mkdir -p /system/bin /usr/local/bin /usr/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
-          cat > /data/data/com.termux/files/usr/bin/cc <<'CCEOF'
-          #!/data/data/com.termux/files/usr/bin/sh
-          P=/data/data/com.termux/files/usr
-          for a in "$@"; do
-            case "$a" in
-              -print-file-name=*) echo "$P/lib/${a#-print-file-name=}"; exit 0 ;;
-            esac
-          done
-          printf '#include <...> search starts here:\n %s/include\nEnd of search list.\n' "$P" >&2
-          exit 0
-          CCEOF
-          chmod +x /data/data/com.termux/files/usr/bin/cc
-          ls /data/data/com.termux/files/usr/lib/crt* 2>&1 | sed 's/^/::warning::CRT /' || true
-          ls -l /data/data/com.termux/files/usr/lib/libc.so /system/lib64/libc.so 2>&1 | sed 's/^/::warning::LIBC /' || true
-          ls /system/lib64 2>&1 | head -20 | sed 's/^/::warning::SYS /' || true
-          find /data/data/com.termux/files/usr -name 'crtbegin_static.o' 2>/dev/null | sed 's/^/::warning::FOUND /' || true
-          for f in crtbegin_static.o crtbeginS.o crti.o crtn.o crt1.o Scrt1.o rcrt1.o; do
-            if [ ! -f "/data/data/com.termux/files/usr/lib/$f" ] && [ -f /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o ]; then
-              cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
-            fi
-          done
-          if [ -e /system/lib64/libc.so ]; then ln -sf /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>/dev/null || true; fi
-          for l in libm.so libdl.so libpthread.so librt.so; do
-            rm -f "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true
-            ln -sf libc.so "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true
-          done
-      - name: Build Native Bionic (pkg zig)
-        id: native
-        continue-on-error: true
-        run: |
-          W=/data/data/com.termux/files/usr/work
-          cd "$W/repo"
-          export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
-          export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
-          ver=$(zig version 2>/dev/null || echo none)
-          echo "pkg zig version: $ver"
-          case "$ver" in
-            0.17.*) ;;
-            *) exit 21 ;;
-          esac
-          rc=0
-          zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
-          cat "$W/native.log"
-          grep -m1 "error:" "$W/native.log" | sed 's/^/::error::/' || true
-          grep -E -m1 "^[^ ].*\.zig:[0-9]+:[0-9]+: error:" "$W/native.log" | sed 's/^/::warning::LOC /' || true
-          if [ $rc -ne 0 ]; then
-            if grep -qi "incompatible\|fingerprint" "$W/native.log"; then exit 11; fi
-            if grep -q "unable to provide libc" "$W/native.log"; then exit 14; fi
-            if grep -q "undefined symbol" "$W/native.log"; then exit 13; fi
-            if grep -q "error:" "$W/native.log"; then exit 12; fi
-            exit 15
-          fi
-          exit 0
-      - name: Fallback musl statis
-        if: steps.native.outcome == 'failure'
-        run: |
-          W=/data/data/com.termux/files/usr/work
-          cd "$W/repo"
-          ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
+          cp /data/data/com.termux/files/usr/bin/getprop /usr/bin/getprop 2>/dev/null || true
           zig version
-          export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
-          export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
-          zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
-      - name: Smoke binary
+      - name: Unduh sumber
+        run: |
+          W=/data/data/com.termux/files/usr/work
+          mkdir -p "$W/repo"
+          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
+          tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
+          ls "$W/repo"
+      - name: Build Native Bionic Binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
+          export ZIG_GLOBAL_CACHE_DIR=/data/data/com.termux/files/usr/work/zig-global-cache
+          export ZIG_LOCAL_CACHE_DIR="$PWD/.zig-cache"
+          zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
           zig-out/bin/sleepycat eval "40+2"
