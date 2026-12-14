@@ -12,12 +12,12 @@ jobs:
     steps:
       - name: Install alat
         run: |
-          pkg update -y || { sleep 5; pkg update -y; }
-          pkg install -y git curl xz-utils || { sleep 5; pkg install -y git curl xz-utils; }
-          pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
+          timeout 300 pkg update -y || { sleep 5; timeout 300 pkg update -y; }
+          timeout 600 pkg install -y git curl xz-utils || { sleep 5; timeout 600 pkg install -y git curl xz-utils; }
+          timeout 600 pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
-          git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
+          timeout 180 git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 --max-time 180 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::warning::GIT /' || true
           if [ -f "$W/src.tar.gz" ]; then tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1; fi
           ls "$W/repo"
