@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const GlyphBitmap = struct {
     w: usize,
@@ -53,8 +54,10 @@ pub const Font = struct {
 fn isAbsPath(p: []const u8) bool {
     if (p.len == 0) return false;
     if (p[0] == '/') return true;
-    if (p.len >= 3 and p[1] == ':' and (p[2] == '\\' or p[2] == '/')) return true;
-    if (p.len >= 2 and p[0] == '\\' and p[1] == '\\') return true;
+    if (builtin.os.tag == .windows) {
+        if (p.len >= 3 and p[1] == ':' and (p[2] == '\\' or p[2] == '/')) return true;
+        if (p.len >= 2 and p[0] == '\\' and p[1] == '\\') return true;
+    }
     return false;
 }
 pub fn loadFont(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !*Font {
