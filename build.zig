@@ -13,8 +13,8 @@ pub fn build(b: *std.Build) void {
     if (target.result.abi.isAndroid()) {
         exe.pie = true;
         const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
-        mod.addLibraryPath(b.cwdRelativePath("/system/lib64"));
-        mod.addLibraryPath(b.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));
+        mod.addLibraryPath(b.graph.cwdRelativePath("/system/lib64"));
+        mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));
     }
     if (target.result.os.tag == .windows) {
         exe.root_module.linkSystemLibrary("user32", .{});
