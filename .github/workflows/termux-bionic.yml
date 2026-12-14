@@ -52,7 +52,7 @@ jobs:
         run: |
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W/repo"
-          curl --retry 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
+          curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz" || curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "https://api.github.com/repos/${{ github.repository }}/tarball/master" -o "$W/src.tar.gz"
           tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
           ls "$W/repo"
       - name: Build Native Bionic (pkg zig)
