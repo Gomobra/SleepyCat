@@ -53,12 +53,17 @@ jobs:
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           ok=0
+          curl -sS -o /dev/null -w "github_code=%{http_code}\n" https://github.com 2>&1 | sed 's/^/::warning::NET /' || true
           git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" && ok=1 || true
           if [ $ok -eq 0 ]; then
-            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz" 2>"$W/curl1.log" && ok=1 || true
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL "https://cdn.jsdelivr.net/gh/${{ github.repository }}@master.tar.gz" -o "$W/src.tar.gz" 2>"$W/curl1.log" && ok=1 || true
+          fi
+          if [ $ok -eq 0 ]; then
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz" 2>"$W/curl2.log" && ok=1 || true
           fi
           grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::error::GIT /' || true
-          grep -m1 . "$W/curl1.log" 2>/dev/null | sed 's/^/::error::CURL1 /' || true
+          grep -m1 . "$W/curl1.log" 2>/dev/null | sed 's/^/::error::JSD /' || true
+          grep -m1 . "$W/curl2.log" 2>/dev/null | sed 's/^/::error::CURL1 /' || true
           if [ $ok -eq 0 ]; then exit 1; fi
           if [ -f "$W/src.tar.gz" ]; then
             mkdir -p "$W/repo2"
