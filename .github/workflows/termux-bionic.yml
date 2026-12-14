@@ -14,7 +14,7 @@ jobs:
         run: |
           pkg update -y
           pkg install -y git curl xz-utils
-          pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
+          pkg install -y zig ndk-sysroot clang || echo "WARN pkg zig/ndk-sysroot/clang gagal"
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
