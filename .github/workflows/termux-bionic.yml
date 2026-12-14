@@ -45,6 +45,9 @@ jobs:
               cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
             fi
           done
+          for l in libm.so libdl.so libpthread.so librt.so; do
+            if [ ! -f "/data/data/com.termux/files/usr/lib/$l" ]; then printf 'INPUT(-lc)\n' > "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true; fi
+          done
       - name: Unduh sumber
         run: |
           W=/data/data/com.termux/files/usr/work
