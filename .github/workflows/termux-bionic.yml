@@ -49,14 +49,14 @@ jobs:
               cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
             fi
           done
-          if [ -e /system/lib64/libc.so ]; then cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>/dev/null || true; fi
+          if [ -e /system/lib64/libc.so ]; then cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>"$W/cp0.log" || grep -m1 . "$W/cp0.log" | sed 's/^/::error::CP0 /'; fi
           rm -f "/data/data/com.termux/files/usr/lib/libm.so" 2>/dev/null || true
           cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           patchelf --set-soname libm.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           S="$W/sysroot"
           mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
-          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libc.so" 2>/dev/null || true
-          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>/dev/null || true
+          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libc.so" 2>"$W/cp1.log" || grep -m1 . "$W/cp1.log" | sed 's/^/::error::CP1 /'
+          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>"$W/cp2.log" || grep -m1 . "$W/cp2.log" | sed 's/^/::error::CP2 /'
           patchelf --set-soname libm.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>/dev/null || true
           cp "$S/usr/lib/aarch64-linux-android/33/libc.so" "$S/usr/lib/aarch64-linux-android/libc.so" 2>/dev/null || true
           cp "$S/usr/lib/aarch64-linux-android/33/libm.so" "$S/usr/lib/aarch64-linux-android/libm.so" 2>/dev/null || true
