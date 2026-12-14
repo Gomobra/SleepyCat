@@ -56,11 +56,12 @@ jobs:
           patchelf --set-soname libm.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           S="$W/sysroot"
           mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
-          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libc.so" 2>"$W/cp1.log" || grep -m1 . "$W/cp1.log" | sed 's/^/::error::CP1 /'
-          cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>"$W/cp2.log" || grep -m1 . "$W/cp2.log" | sed 's/^/::error::CP2 /'
-          patchelf --set-soname libm.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>/dev/null || true
-          cp "$S/usr/lib/aarch64-linux-android/33/libc.so" "$S/usr/lib/aarch64-linux-android/libc.so" 2>/dev/null || true
-          cp "$S/usr/lib/aarch64-linux-android/33/libm.so" "$S/usr/lib/aarch64-linux-android/libm.so" 2>/dev/null || true
+          for d in "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android" "$S/usr/lib" "$S/lib" /data/data/com.termux/files/usr/lib; do
+            mkdir -p "$d" 2>/dev/null || true
+            cp /system/lib64/libc.so "$d/libc.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
+            cp /system/lib64/libc.so "$d/libm.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
+            patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
+          done
           cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
           ln -sfn /data/data/com.termux/files/usr/include "$S/usr/include"
           ls "$S/usr/lib/aarch64-linux-android/33" 2>&1 | sed 's/^/::warning::SYSROOT /' || true
