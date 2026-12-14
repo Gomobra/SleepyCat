@@ -26,7 +26,7 @@ jobs:
         run: |
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
-          curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
+          curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz" 2>"$W/zigdl.log" || { grep -m1 . "$W/zigdl.log" | sed 's/^/::error::ZIGDL /'; exit 1; }
           tar -xf "$W/zig.tar.xz" -C "$W"
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
