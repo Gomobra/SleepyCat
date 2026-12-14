@@ -12,8 +12,8 @@ jobs:
     steps:
       - name: Install alat
         run: |
-          timeout 300 pkg update -y || { sleep 5; timeout 300 pkg update -y; }
-          timeout 600 pkg install -y git curl xz-utils || { sleep 5; timeout 600 pkg install -y git curl xz-utils; }
+          for i in 1 2 3 4 5; do timeout 300 pkg update -y && break || sleep 10; done
+          for i in 1 2 3 4 5; do timeout 600 pkg install -y git curl xz-utils && break || sleep 10; done
           timeout 600 pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
