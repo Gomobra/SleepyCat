@@ -53,6 +53,7 @@ jobs:
               cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
             fi
           done
+          if [ -e /system/lib64/libc.so ]; then ln -sf /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>/dev/null || true; fi
           for l in libm.so libdl.so libpthread.so librt.so; do
             rm -f "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true
             ln -sf libc.so "/data/data/com.termux/files/usr/lib/$l" 2>/dev/null || true
