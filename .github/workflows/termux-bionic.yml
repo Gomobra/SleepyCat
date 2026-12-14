@@ -27,7 +27,9 @@ jobs:
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz" 2>"$W/zigdl.log" || { grep -m1 . "$W/zigdl.log" | sed 's/^/::error::ZIGDL /'; exit 1; }
-          tar -xf "$W/zig.tar.xz" -C "$W"
+          echo "::warning::STAGE curl-ok"
+          tar -xf "$W/zig.tar.xz" -C "$W" 2>"$W/tar.log" || { grep -m1 . "$W/tar.log" | sed 's/^/::error::TAR /'; exit 1; }
+          echo "::warning::STAGE tar-ok"
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
@@ -45,12 +47,15 @@ jobs:
           exit 0
           CCEOF
           chmod +x /data/data/com.termux/files/usr/bin/cc
+          echo "::warning::STAGE cc-ok"
           for f in crtbegin_static.o crtbeginS.o crti.o crtn.o crt1.o Scrt1.o rcrt1.o; do
             if [ ! -f "/data/data/com.termux/files/usr/lib/$f" ] && [ -f /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o ]; then
               cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
             fi
           done
+          echo "::warning::STAGE crt-ok"
           if [ -e /system/lib64/libc.so ]; then cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>"$W/cp0.log" || grep -m1 . "$W/cp0.log" | sed 's/^/::error::CP0 /'; fi
+          echo "::warning::STAGE libc-ok"
           rm -f "/data/data/com.termux/files/usr/lib/libm.so" 2>/dev/null || true
           cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           patchelf --set-soname libm.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
