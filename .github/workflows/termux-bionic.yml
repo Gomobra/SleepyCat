@@ -56,17 +56,17 @@ jobs:
           echo "::warning::STAGE crt-ok"
           echo "::warning::STAGE libc-skip-prefix"
           echo "::warning::STAGE libc-ok"
-          rm -f "/data/data/com.termux/files/usr/lib/libm.so" 2>/dev/null || true
-          cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
-          patchelf --set-soname libm.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
+          LIBM_SRC=/system/lib64/libm.so
+          [ -e "$LIBM_SRC" ] || LIBM_SRC=/system/lib64/libc.so
+          ls -l "$LIBM_SRC" 2>&1 | sed 's/^/::warning::LIBMSRC /' || true
           S="$W/sysroot"
           mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
           echo "::warning::STAGE mkdir-ok"
-          for d in "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android" "$S/usr/lib" "$S/lib"; do
+          for d in "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android" "$S/usr/lib" "$S/lib" /data/data/com.termux/files/usr/lib /data/data/com.termux/files/usr/lib/aarch64-linux-android/33; do
             mkdir -p "$d" 2>/dev/null || true
             cp /system/lib64/libc.so "$d/libc.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
-            cp /system/lib64/libc.so "$d/libm.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
-            patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
+            cp "$LIBM_SRC" "$d/libm.so" 2>&1 | sed "s|^|::warning::CPM $d |" || true
+            [ "$LIBM_SRC" = /system/lib64/libc.so ] && patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
           done
           echo "::warning::STAGE loop-ok"
           cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
@@ -86,6 +86,8 @@ jobs:
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
           ver=$(zig version 2>/dev/null || echo none)
           echo "pkg zig version: $ver"
+          ls -l /data/data/com.termux/files/usr/lib/libm.so "$W/sysroot/usr/lib/aarch64-linux-android/33/libm.so" /data/data/com.termux/files/usr/lib/aarch64-linux-android/33/libm.so 2>&1 | sed 's/^/::warning::LIBMP /' || true
+          patchelf --print-soname /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::SONAME /' || true
           case "$ver" in
             0.17.*) ;;
             *) exit 21 ;;
