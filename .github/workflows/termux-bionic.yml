@@ -50,6 +50,8 @@ jobs:
           rc=0
           zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
           cat "$W/native.log"
+          grep -m1 "error:" "$W/native.log" | sed 's/^/::error::/' || true
+          grep -E -m1 "^[^ ].*\.zig:[0-9]+:[0-9]+: error:" "$W/native.log" | sed 's/^/::warning::LOC /' || true
           if [ $rc -ne 0 ]; then
             if grep -qi "incompatible\|fingerprint" "$W/native.log"; then exit 11; fi
             if grep -q "unable to provide libc" "$W/native.log"; then exit 14; fi
