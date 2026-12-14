@@ -45,6 +45,8 @@ jobs:
           CCEOF
           chmod +x /data/data/com.termux/files/usr/bin/cc
           ls /data/data/com.termux/files/usr/lib/crt* 2>&1 | sed 's/^/::warning::CRT /' || true
+          ls -l /data/data/com.termux/files/usr/lib/libc.so /system/lib64/libc.so 2>&1 | sed 's/^/::warning::LIBC /' || true
+          ls /system/lib64 2>&1 | head -20 | sed 's/^/::warning::SYS /' || true
           find /data/data/com.termux/files/usr -name 'crtbegin_static.o' 2>/dev/null | sed 's/^/::warning::FOUND /' || true
           for f in crtbegin_static.o crtbeginS.o crti.o crtn.o crt1.o Scrt1.o rcrt1.o; do
             if [ ! -f "/data/data/com.termux/files/usr/lib/$f" ] && [ -f /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o ]; then
