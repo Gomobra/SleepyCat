@@ -19,7 +19,7 @@ jobs:
         run: |
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
-          curl -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
+          curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
           tar -xf "$W/zig.tar.xz" -C "$W"
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
@@ -52,7 +52,7 @@ jobs:
         run: |
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W/repo"
-          curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
+          curl --retry 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
           ls "$W/repo"
       - name: Build Native Bionic (pkg zig)
