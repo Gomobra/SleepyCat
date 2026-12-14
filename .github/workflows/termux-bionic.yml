@@ -12,8 +12,9 @@ jobs:
     steps:
       - name: Install alat
         run: |
-          for i in 1 2 3; do timeout 120 pkg update -y && break || sleep 10; done
-          for i in 1 2 3; do timeout 300 pkg install -y git curl xz-utils && break || sleep 10; done
+          sed -i 's|https://packages.termux.dev/apt/termux-main|https://grimler.se/termux-packages-24|g' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || true
+          for i in 1 2 3 4 5 6 7 8; do timeout 120 pkg update -y && break || sleep 15; done
+          for i in 1 2 3 4 5 6 7 8; do timeout 300 pkg install -y git curl xz-utils && break || sleep 15; done
           timeout 300 pkg install -y zig ndk-sysroot patchelf || echo "WARN pkg zig/ndk-sysroot/patchelf gagal"
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
