@@ -61,14 +61,18 @@ jobs:
           patchelf --set-soname libm.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           S="$W/sysroot"
           mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
+          echo "::warning::STAGE mkdir-ok"
           for d in "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android" "$S/usr/lib" "$S/lib" /data/data/com.termux/files/usr/lib; do
             mkdir -p "$d" 2>/dev/null || true
             cp /system/lib64/libc.so "$d/libc.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
             cp /system/lib64/libc.so "$d/libm.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
             patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
           done
+          echo "::warning::STAGE loop-ok"
           cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
+          echo "::warning::STAGE crtcp-ok"
           ln -sfn /data/data/com.termux/files/usr/include "$S/usr/include"
+          echo "::warning::STAGE sysroot-ok"
           ls "$S/usr/lib/aarch64-linux-android/33" 2>&1 | sed 's/^/::warning::SYSROOT /' || true
           ls -l /data/data/com.termux/files/usr/lib/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::LIBC /' || true
           zig version
