@@ -14,7 +14,7 @@ jobs:
         run: |
           for i in 1 2 3; do timeout 120 pkg update -y && break || sleep 10; done
           for i in 1 2 3; do timeout 300 pkg install -y git curl xz-utils && break || sleep 10; done
-          timeout 300 pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
+          timeout 300 pkg install -y zig ndk-sysroot patchelf || echo "WARN pkg zig/ndk-sysroot/patchelf gagal"
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           timeout 180 git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 --max-time 180 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
@@ -51,11 +51,15 @@ jobs:
           done
           if [ -e /system/lib64/libc.so ]; then cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libc.so 2>/dev/null || true; fi
           rm -f "/data/data/com.termux/files/usr/lib/libm.so" 2>/dev/null || true
-          ln -sf libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
+          cp /system/lib64/libc.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
+          patchelf --set-soname libm.so /data/data/com.termux/files/usr/lib/libm.so 2>/dev/null || true
           S="$W/sysroot"
-          mkdir -p "$S/usr/lib/aarch64-linux-android/33"
+          mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
           cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libc.so" 2>/dev/null || true
           cp /system/lib64/libc.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>/dev/null || true
+          patchelf --set-soname libm.so "$S/usr/lib/aarch64-linux-android/33/libm.so" 2>/dev/null || true
+          cp "$S/usr/lib/aarch64-linux-android/33/libc.so" "$S/usr/lib/aarch64-linux-android/libc.so" 2>/dev/null || true
+          cp "$S/usr/lib/aarch64-linux-android/33/libm.so" "$S/usr/lib/aarch64-linux-android/libm.so" 2>/dev/null || true
           cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
           ln -sfn /data/data/com.termux/files/usr/include "$S/usr/include"
           ls "$S/usr/lib/aarch64-linux-android/33" 2>&1 | sed 's/^/::warning::SYSROOT /' || true
