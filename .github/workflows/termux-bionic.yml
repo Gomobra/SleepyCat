@@ -15,7 +15,8 @@ jobs:
           sed -i 's|https://packages.termux.dev/apt/termux-main|https://grimler.se/termux-packages-24|g' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || true
           for i in 1 2 3 4 5 6 7 8; do timeout 120 pkg update -y && break || sleep 15; done
           for i in 1 2 3 4 5 6 7 8; do timeout 300 pkg install -y git curl xz-utils && break || sleep 15; done
-          timeout 300 pkg install -y zig ndk-sysroot patchelf || echo "WARN pkg zig/ndk-sysroot/patchelf gagal"
+          timeout 300 pkg install -y zig ndk-sysroot patchelf clang || echo "WARN pkg zig/ndk-sysroot/patchelf/clang gagal"
+          command -v clang >/dev/null 2>&1 && echo "::warning::CLANG ok" || echo "::warning::CLANG MISSING"
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           timeout 180 git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 --max-time 180 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
@@ -35,6 +36,7 @@ jobs:
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
+          if command -v clang >/dev/null 2>&1; then echo "::warning::STAGE cc-clang-asli"; else
           cat > /data/data/com.termux/files/usr/bin/cc <<'CCEOF'
           #!/data/data/com.termux/files/usr/bin/sh
           P=/data/data/com.termux/files/usr
@@ -47,6 +49,7 @@ jobs:
           exit 0
           CCEOF
           chmod +x /data/data/com.termux/files/usr/bin/cc
+          fi
           echo "::warning::STAGE cc-ok"
           for f in crtbegin_static.o crtbeginS.o crti.o crtn.o crt1.o Scrt1.o rcrt1.o; do
             if [ ! -f "/data/data/com.termux/files/usr/lib/$f" ] && [ -f /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o ]; then
@@ -94,7 +97,10 @@ jobs:
             *) exit 21 ;;
           esac
           rc=0
+          export ZIG_VERBOSE_LINK=1
           zig build --sysroot "$W/sysroot" -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
+          grep -o '\-L[^ ]*' "$W/native.log" | sort -u | head -8 | sed 's|^|::warning::LDIR |' || true
+          zig libc 2>&1 | sed 's/^/::warning::LIBCINFO /' | head -12 || true
           cat "$W/native.log"
           grep -m1 "error:" "$W/native.log" | sed 's/^/::error::/' || true
           grep -E -m1 "^[^ ].*\.zig:[0-9]+:[0-9]+: error:" "$W/native.log" | sed 's/^/::warning::LOC /' || true
