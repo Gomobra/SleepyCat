@@ -41,22 +41,23 @@ jobs:
           cd "$W/repo"
           export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
-          zig version >"$W/native.log" 2>&1 || echo "zig pkg tidak ada" >>"$W/native.log"
+          ver=$(zig version 2>/dev/null || echo none)
+          echo "pkg zig version: $ver"
+          case "$ver" in
+            0.17.*) ;;
+            *) exit 21 ;;
+          esac
           rc=0
-          zig build -Doptimize=ReleaseFast >>"$W/native.log" 2>&1 || rc=$?
+          zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
           cat "$W/native.log"
-          {
-            echo "## native rc=$rc"
-            echo '```'
-            head -30 "$W/native.log"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
-          first=$(grep -m1 -i error "$W/native.log" | cut -c1-110)
-          if [ -z "$first" ]; then first=$(head -1 "$W/native.log" | cut -c1-110); fi
-          state=success
-          if [ $rc -ne 0 ]; then state=failure; fi
-          curl -s -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -d "{\"state\":\"$state\",\"context\":\"termux-native\",\"description\":\"rc=$rc $first\"}" || true
-          exit $rc
+          if [ $rc -ne 0 ]; then
+            if grep -qi "incompatible\|fingerprint" "$W/native.log"; then exit 11; fi
+            if grep -q "unable to provide libc" "$W/native.log"; then exit 14; fi
+            if grep -q "undefined symbol" "$W/native.log"; then exit 13; fi
+            if grep -q "error:" "$W/native.log"; then exit 12; fi
+            exit 15
+          fi
+          exit 0
       - name: Fallback musl statis
         if: steps.native.outcome == 'failure'
         run: |
