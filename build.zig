@@ -15,6 +15,9 @@ pub fn build(b: *std.Build) void {
         const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
         mod.addLibraryPath(b.graph.cwdRelativePath("/system/lib64"));
         mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));
+        if (std.Io.Dir.cwd().access(b.graph.io, "libc.txt", .{})) |_| {
+            exe.setLibCFile(b.path("libc.txt"));
+        } else |_| {}
     }
     if (target.result.os.tag == .windows) {
         exe.root_module.linkSystemLibrary("user32", .{});

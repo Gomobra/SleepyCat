@@ -69,6 +69,8 @@ jobs:
             mkdir -p "$d" 2>/dev/null || true
             cp /system/lib64/libc.so "$d/libc.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
             cp "$LIBM_SRC" "$d/libm.so" 2>&1 | sed "s|^|::warning::CPM $d |" || true
+            cp /system/lib64/libdl.so "$d/libdl.so" 2>/dev/null || true
+            cp /system/lib64/libpthread.so "$d/libpthread.so" 2>/dev/null || true
             [ "$LIBM_SRC" = /system/lib64/libc.so ] && patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
           done
           echo "::warning::STAGE loop-ok"
@@ -80,6 +82,10 @@ jobs:
           ls "$S/usr/lib/aarch64-linux-android/33" 2>&1 | sed 's/^/::warning::SYSROOT /' || true
           ls -l /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::LIBC /' || true
           zig version 2>&1 | sed 's/^/::warning::ZIGVER /' || echo "::error::ZIGVER failed"
+          cc -print-file-name=crtbegin_dynamic.o 2>&1 | sed 's/^/::warning::CCCRT /' || true
+          P=/data/data/com.termux/files/usr
+          { echo "include_dir=$P/include"; echo "sys_include_dir=$P/include/aarch64-linux-android"; echo "crt_dir=$P/usr/lib/aarch64-linux-android/33"; echo "msvc_lib_dir="; echo "kernel32_lib_dir="; echo "gcc_dir="; } > "$W/repo/libc.txt"
+          echo "::warning::STAGE libctxt-ok"
       - name: Build Native Bionic (pkg zig)
         id: native
         continue-on-error: true
