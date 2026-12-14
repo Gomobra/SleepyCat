@@ -98,7 +98,7 @@ jobs:
           esac
           rc=0
           export ZIG_VERBOSE_LINK=1
-          zig build --sysroot "$W/sysroot" -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
+          zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
           grep -o '\-L[^ ]*' "$W/native.log" | sort -u | head -8 | sed 's|^|::warning::LDIR |' || true
           zig libc 2>&1 | sed 's/^/::warning::LIBCINFO /' | head -12 || true
           cat "$W/native.log"

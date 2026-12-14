@@ -10,6 +10,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const exe = b.addExecutable(.{ .name = "sleepycat", .root_module = mod });
+    if (target.result.abi.isAndroid()) {
+        exe.pie = true;
+        const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
+        mod.addLibraryPath(.{ .cwd_relative = "/system/lib64" });
+        mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{prefix}) });
+    }
     if (target.result.os.tag == .windows) {
         exe.root_module.linkSystemLibrary("user32", .{});
         exe.root_module.linkSystemLibrary("gdi32", .{});
