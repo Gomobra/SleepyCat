@@ -39,7 +39,7 @@ jobs:
       - name: X11 GUI smoke under Xvfb
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb x11-apps
+          sudo apt-get install -y -qq xvfb x11-apps x11-utils fonts-dejavu-core
           zig build
           Xvfb :99 -screen 0 1024x768x24 &
           sleep 2
