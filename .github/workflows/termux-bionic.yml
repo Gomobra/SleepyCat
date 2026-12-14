@@ -13,7 +13,8 @@ jobs:
       - name: Install alat
         run: |
           pkg update -y
-          pkg install -y git curl xz-utils zig ndk-sysroot
+          pkg install -y git curl xz-utils
+          pkg install -y zig ndk-sysroot || echo "WARN pkg zig/ndk-sysroot gagal"
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -40,11 +41,12 @@ jobs:
           cd "$W/repo"
           export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
-          zig version
+          zig version >"$W/native.log" 2>&1 || echo "zig pkg tidak ada" >>"$W/native.log"
           rc=0
-          zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
+          zig build -Doptimize=ReleaseFast >>"$W/native.log" 2>&1 || rc=$?
           cat "$W/native.log"
-          first=$(head -1 "$W/native.log" | cut -c1-120)
+          first=$(grep -m1 -i error "$W/native.log" | cut -c1-110)
+          if [ -z "$first" ]; then first=$(head -1 "$W/native.log" | cut -c1-110); fi
           state=success
           if [ $rc -ne 0 ]; then state=failure; fi
           curl -s -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -d "{\"state\":\"$state\",\"context\":\"termux-native\",\"description\":\"rc=$rc $first\"}" || true
