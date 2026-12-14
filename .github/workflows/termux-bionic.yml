@@ -51,9 +51,21 @@ jobs:
       - name: Unduh sumber
         run: |
           W=/data/data/com.termux/files/usr/work
-          mkdir -p "$W/repo"
-          curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz" || curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "https://api.github.com/repos/${{ github.repository }}/tarball/master" -o "$W/src.tar.gz"
-          tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
+          mkdir -p "$W"
+          ok=0
+          git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" && ok=1 || true
+          if [ $ok -eq 0 ]; then
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz" 2>"$W/curl1.log" && ok=1 || true
+          fi
+          grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::error::GIT /' || true
+          grep -m1 . "$W/curl1.log" 2>/dev/null | sed 's/^/::error::CURL1 /' || true
+          if [ $ok -eq 0 ]; then exit 1; fi
+          if [ -f "$W/src.tar.gz" ]; then
+            mkdir -p "$W/repo2"
+            tar -xzf "$W/src.tar.gz" -C "$W/repo2" --strip-components=1
+            rm -rf "$W/repo"
+            mv "$W/repo2" "$W/repo"
+          fi
           ls "$W/repo"
       - name: Build Native Bionic (pkg zig)
         id: native
