@@ -190,7 +190,7 @@ pub const Engine = struct {
             .set_proto = undefined,
         };
         g.* = .{ .props = std.StringHashMap(Value).init(alloc) };
-        genv.* = .{ .vars = std.StringHashMap(Value).init(alloc), .this = .{ .obj = g } };
+        genv.* = .{ .vars = std.StringHashMap(Value).init(alloc), .this = .{ .obj = g }, .is_var_boundary = true };
         try e.installPrototypes();
         try e.installBuiltins();
         return e;
@@ -385,6 +385,7 @@ fn envSetVarDecl(e: *Engine, env: *Env, kind: []const u8, name: []const u8, v: V
         while (cur) |c| {
             if (c.is_var_boundary) {
                 try c.vars.put(name, v);
+                if (c.parent == null) try e.global.props.put(name, v);
                 return;
             }
             cur = c.parent;
@@ -805,7 +806,10 @@ fn hoistStmt(e: *Engine, s: *Stmt, env: *Env) Error!void {
             if (std.mem.eql(u8, vd.kind, "var")) {
                 for (vd.items) |it| {
                     if (it.pattern) |pat| try hoistPattern(pat, env, e);
-                    if (it.name.len > 0 and !env.vars.contains(it.name)) try env.vars.put(it.name, .undefined);
+                    if (it.name.len > 0 and !env.vars.contains(it.name)) {
+                        try env.vars.put(it.name, .undefined);
+                        if (env == e.global_env and !e.global.props.contains(it.name)) try e.global.props.put(it.name, .undefined);
+                    }
                 }
             }
         },
