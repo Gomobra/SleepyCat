@@ -2,6 +2,9 @@ name: Build Native in Termux Bionic
 on: [push, workflow_dispatch]
 jobs:
   build-bionic:
+    permissions:
+      contents: read
+      statuses: write
     runs-on: ubuntu-24.04-arm
     container:
       image: termux/termux-docker:latest
@@ -22,7 +25,6 @@ jobs:
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
-          zig version
       - name: Unduh sumber
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -30,21 +32,34 @@ jobs:
           curl -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1
           ls "$W/repo"
-      - name: Build Native Bionic Binary
+      - name: Build Native Bionic (pkg zig)
+        id: native
+        continue-on-error: true
         run: |
           W=/data/data/com.termux/files/usr/work
           cd "$W/repo"
           export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
-          echo "=== pkg zig (native bionic attempt) ==="
           zig version
           rc=0
           zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
           cat "$W/native.log"
-          if [ $rc -ne 0 ]; then
-            echo "=== native gagal rc=$rc, fallback musl tarball ==="
-            ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
-            zig version
-            zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
-          fi
+          first=$(head -1 "$W/native.log" | cut -c1-120)
+          state=success
+          if [ $rc -ne 0 ]; then state=failure; fi
+          curl -s -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -d "{\"state\":\"$state\",\"context\":\"termux-native\",\"description\":\"rc=$rc $first\"}" || true
+          exit $rc
+      - name: Fallback musl statis
+        if: steps.native.outcome == 'failure'
+        run: |
+          W=/data/data/com.termux/files/usr/work
+          cd "$W/repo"
+          ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
+          zig version
+          export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
+          export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
+          zig build --sysroot /data/data/com.termux/files/usr -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
+      - name: Smoke binary
+        run: |
+          cd /data/data/com.termux/files/usr/work/repo
           zig-out/bin/sleepycat eval "40+2"
