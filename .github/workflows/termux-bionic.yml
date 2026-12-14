@@ -45,6 +45,12 @@ jobs:
           rc=0
           zig build -Doptimize=ReleaseFast >>"$W/native.log" 2>&1 || rc=$?
           cat "$W/native.log"
+          {
+            echo "## native rc=$rc"
+            echo '```'
+            head -30 "$W/native.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
           first=$(grep -m1 -i error "$W/native.log" | cut -c1-110)
           if [ -z "$first" ]; then first=$(head -1 "$W/native.log" | cut -c1-110); fi
           state=success
