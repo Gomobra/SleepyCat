@@ -13,7 +13,7 @@ jobs:
       - name: Install alat
         run: |
           sed -i 's|https://packages.termux.dev/apt/termux-main|https://grimler.se/termux-packages-24|g' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || true
-          grep -q 'packages.termux.dev' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || echo 'deb https://packages.termux.dev/apt/termux-main stable main' >> /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list
+          { grep -q 'packages.termux.dev' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || echo 'deb https://packages.termux.dev/apt/termux-main stable main' >> /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list; } 2>/dev/null || true
           for i in 1 2 3 4 5 6 7 8; do timeout 120 pkg update -y && break || sleep 15; done
           for i in 1 2 3 4 5 6 7 8; do timeout 300 pkg install -y git curl xz-utils && break || sleep 15; done
           for i in 1 2 3 4; do timeout 300 pkg install -y zig ndk-sysroot patchelf clang && break || sleep 15; done
@@ -24,7 +24,7 @@ jobs:
           timeout 180 git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 --max-time 180 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::warning::GIT /' || true
           if [ -f "$W/src.tar.gz" ]; then tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1; fi
-          ls "$W/repo"
+          ls "$W/repo" 2>&1 | sed 's/^/::warning::REPO /' || true
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
