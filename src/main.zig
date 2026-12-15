@@ -13,10 +13,10 @@ pub const fontmod = @import("render/font.zig");
 pub const imagemod = @import("render/image.zig");
 
 pub fn main(min: std.process.Init.Minimal) !void {
-    var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const gpa = std.heap.smp_allocator;
+    const gpa = std.heap.c_allocator;
     var it = try std.process.Args.Iterator.initAllocator(min.args, gpa);
     defer it.deinit();
     var args_list: std.ArrayList([]const u8) = .empty;
