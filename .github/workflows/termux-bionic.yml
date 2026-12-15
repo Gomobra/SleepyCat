@@ -133,16 +133,13 @@ jobs:
           llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP' | sed 's/^/::warning::ELF /' || true
           set +e
           printf 'pub fn main() void {}\n' > "$W/t.zig"
-          zig build-exe "$W/t.zig" -lc -dynamic -femit-bin="$W/tiny" 2>"$W/tiny.log"; echo "::warning::TINYBUILD=$?"
-          grep -m1 'error:' "$W/tiny.log" | sed 's/^/::warning::TINYERR /'
+          zig build-exe "$W/t.zig" -lc -dynamic -femit-bin="$W/tiny" >"$W/tiny.log" 2>&1; echo "::warning::TINYBUILD=$?"
+          tail -3 "$W/tiny.log" | tr '\n' ';' | sed 's/^/::warning::TINYLOG /'
           termux-elf-cleaner "$W/tiny" >/dev/null 2>&1
           "$W/tiny"; echo "::warning::TINYRC=$?"
           printf 'int main(void){return 0;}\n' > "$W/t.c"
-          cc "$W/t.c" -o "$W/tinyc" 2>"$W/tinyc.log"; echo "::warning::TINYCBUILD=$?"
+          cc "$W/t.c" -o "$W/tinyc" >"$W/tinyc.log" 2>&1; echo "::warning::TINYCBUILD=$?"
+          tail -3 "$W/tinyc.log" | tr '\n' ';' | sed 's/^/::warning::TINYCLOG /'
           "$W/tinyc"; echo "::warning::TINYCRC=$?"
-          tail -1 "$W/tiny.log" | sed 's/^/::warning::TINYLOG /'
-          tail -1 "$W/tinyc.log" | sed 's/^/::warning::TINYCLOG /'
-          strace -o "$W/st.log" ./zig-out/bin/sleepycat eval "40+2" 2>/dev/null; echo "::warning::STRACERC=$?"
-          tail -6 "$W/st.log" | tr '\n' ';' | sed 's/^/::warning::STRACE /'
           set -e
           zig-out/bin/sleepycat eval "40+2"
