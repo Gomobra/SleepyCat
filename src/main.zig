@@ -12,15 +12,17 @@ pub const css = @import("render/css.zig");
 pub const fontmod = @import("render/font.zig");
 pub const imagemod = @import("render/image.zig");
 
-pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    const gpa = init.gpa;
-    var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
+pub fn main(min: std.process.Init.Minimal) !void {
+    var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = std.heap.smp_allocator;
+    var it = try std.process.Args.Iterator.initAllocator(min.args, gpa);
     defer it.deinit();
     var args_list: std.ArrayList([]const u8) = .empty;
     defer args_list.deinit(gpa);
     while (it.next()) |a| {
-        try args_list.append(gpa, try init.arena.allocator().dupe(u8, a));
+        try args_list.append(gpa, a);
     }
     const args = args_list.items;
     var stdout_buf: [8192]u8 = undefined;
