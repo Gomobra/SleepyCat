@@ -91,7 +91,11 @@ jobs:
             *) exit 21 ;;
           esac
           awk '/pub fn main\(min:/ {print; print "    std.debug.print(\"MARK0\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          awk '/const io = threaded.io\(\);/ {print; print "    std.debug.print(\"MARKT\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          awk '/var it = try std.process.Args.Iterator.initAllocator/ {print; print "    std.debug.print(\"MARKI\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          awk '/try args_list.append\(gpa, a\);/ {print; print "        std.debug.print(\"MARKL\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
           awk '/const args = args_list.items;/ {print; print "    std.debug.print(\"MARK1\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          grep -c MARK src/main.zig | sed 's/^/::warning::MARKCOUNT /'
           awk '/const w = &stdout.interface;/ {print; print "    std.debug.print(\"MARK2\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
           awk '/if \(args.len < 2\) \{/ {print; print "        std.debug.print(\"MARK3\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
           rc=0
