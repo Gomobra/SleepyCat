@@ -1,4 +1,4 @@
-const std = @import("std");
+﻿const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -18,6 +18,31 @@ pub fn build(b: *std.Build) void {
         mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));
         if (std.Io.Dir.cwd().access(b.graph.io, "libc.txt", .{})) |_| {
             exe.setLibCFile(b.path("libc.txt"));
+        } else |_| {}
+        exe.bundle_compiler_rt = false;
+        const clang_base = b.fmt("{s}/lib/clang", .{prefix});
+        var best_rt_dir: ?[]const u8 = null;
+        var best_ver: u32 = 0;
+        if (std.Io.Dir.openDirAbsolute(b.graph.io, clang_base, .{ .iterate = true })) |tmp| {
+            var dir = tmp;
+            defer dir.close(b.graph.io);
+            var it = dir.iterate();
+            while (it.next(b.graph.io) catch null) |entry| {
+                if (entry.kind != .directory) continue;
+                const ver = std.fmt.parseInt(u32, entry.name, 10) catch continue;
+                const rt_dir = b.fmt("{s}/{s}/lib/linux", .{ clang_base, entry.name });
+                var rt_dir_obj = std.Io.Dir.openDirAbsolute(b.graph.io, rt_dir, .{}) catch continue;
+                defer rt_dir_obj.close(b.graph.io);
+                rt_dir_obj.access(b.graph.io, "libclang_rt.builtins-aarch64-android.a", .{}) catch continue;
+                if (ver >= best_ver) {
+                    best_ver = ver;
+                    best_rt_dir = rt_dir;
+                }
+            }
+            if (best_rt_dir) |d| {
+                mod.addLibraryPath(b.graph.cwdRelativePath(d));
+                mod.linkSystemLibrary("clang_rt.builtins-aarch64-android", .{});
+            }
         } else |_| {}
     }
     if (target.result.os.tag == .windows) {

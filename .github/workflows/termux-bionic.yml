@@ -24,7 +24,7 @@ jobs:
           timeout 180 git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 --max-time 180 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
           grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::warning::GIT /' || true
           if [ -f "$W/src.tar.gz" ]; then tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1; fi
-          ls "$W/repo" 2>&1 | sed 's/^/::warning::REPO /' || true
+          ls "$W/repo" >/dev/null 2>&1 || echo "::warning::REPO missing"
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
@@ -130,7 +130,7 @@ jobs:
         run: |
           cd /data/data/com.termux/files/usr/work/repo
           command -v termux-elf-cleaner >/dev/null 2>&1 && termux-elf-cleaner zig-out/bin/sleepycat 2>&1 | sed 's/^/::warning::CLEANER /' || echo "::warning::CLEANER missing"
-          llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'RELRO|TLS|NEEDED|INTERP|RUNPATH|FLAGS' | sed 's/^/::warning::ELF /' || true
+          llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP' | sed 's/^/::warning::ELF /' || true
           set +e
           printf 'pub fn main() void {}\n' > "$W/t.zig"
           zig build-exe "$W/t.zig" -lc -dynamic -femit-bin="$W/tiny" 2>"$W/tiny.log"; echo "::warning::TINYBUILD=$?"
