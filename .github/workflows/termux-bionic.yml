@@ -130,4 +130,8 @@ jobs:
           cd /data/data/com.termux/files/usr/work/repo
           command -v termux-elf-cleaner >/dev/null 2>&1 && termux-elf-cleaner zig-out/bin/sleepycat 2>&1 | sed 's/^/::warning::CLEANER /' || echo "::warning::CLEANER missing"
           llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'RELRO|TLS|NEEDED|INTERP|RUNPATH|FLAGS' | sed 's/^/::warning::ELF /' || true
+          printf 'pub fn main() void {}\n' > "$W/t.zig"
+          zig build-exe "$W/t.zig" -lc -dynamic -femit-bin="$W/tiny" 2>"$W/tiny.log" && termux-elf-cleaner "$W/tiny" >/dev/null 2>&1; "$W/tiny"; echo "::warning::TINYRC=$?"
+          printf 'int main(void){return 0;}\n' > "$W/t.c"
+          cc "$W/t.c" -o "$W/tinyc" 2>/dev/null && "$W/tinyc"; echo "::warning::TINYCRC=$?"
           zig-out/bin/sleepycat eval "40+2"
