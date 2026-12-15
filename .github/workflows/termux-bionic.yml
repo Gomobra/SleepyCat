@@ -90,6 +90,10 @@ jobs:
             0.17.*) ;;
             *) exit 21 ;;
           esac
+          awk '/pub fn main\(min:/ {print; print "    std.debug.print(\"MARK0\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          awk '/const args = args_list.items;/ {print; print "    std.debug.print(\"MARK1\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          awk '/const w = &stdout.interface;/ {print; print "    std.debug.print(\"MARK2\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
+          awk '/if \(args.len < 2\) \{/ {print; print "        std.debug.print(\"MARK3\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
           rc=0
           export ZIG_VERBOSE_LINK=1
           export LIBRARY_PATH="/system/lib64:/data/data/com.termux/files/usr/lib:$LIBRARY_PATH"
@@ -132,7 +136,8 @@ jobs:
           llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP|RELRO' | sed 's/^/::warning::ELF /' || true
           W=/data/data/com.termux/files/usr/work
           set +e
-          ./zig-out/bin/sleepycat >/dev/null 2>&1; echo "::warning::NOARGSRC=$?"
+          ./zig-out/bin/sleepycat >"$W/out.log" 2>&1; echo "::warning::NOARGSRC=$?"
+          grep MARK "$W/out.log" | tr '\n' ';' | sed 's/^/::warning::MARKS /'
           rm -rf "$W/tp"; mkdir -p "$W/tp/src"
           printf 'pub fn main() void {}\n' > "$W/tp/src/main.zig"
           cp libc.txt "$W/tp/libc.txt" 2>/dev/null || true
