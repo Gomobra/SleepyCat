@@ -179,7 +179,7 @@ jobs:
               b.installArtifact(exe);
           }
           TPEOF
-          (cd "$W/tp" && zig build -Doptimize=ReleaseFast >"$W/tpbuild.log" 2>&1); echo "::warning::TPBUILD=$?"
+          (cd "$W/tp" && ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache" ZIG_LOCAL_CACHE_DIR="$W/tp/.zig-cache" zig build -Doptimize=ReleaseFast >"$W/tpbuild.log" 2>&1); echo "::warning::TPBUILD=$?"
           grep -m1 'error:' "$W/tpbuild.log" | sed 's/^/::warning::TPERR /'
           "$W/tp/zig-out/bin/tp"; echo "::warning::TPRC=$?"
           set -e
