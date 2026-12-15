@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "sleepycat", .root_module = mod });
     if (target.result.abi.isAndroid()) {
         exe.pie = true;
+        exe.linkage = .dynamic;
         const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
         mod.addLibraryPath(b.graph.cwdRelativePath("/system/lib64"));
         mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));

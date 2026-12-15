@@ -31,7 +31,7 @@ jobs:
           mkdir -p "$W"
           curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz" 2>"$W/zigdl.log" || { grep -m1 . "$W/zigdl.log" | sed 's/^/::error::ZIGDL /'; exit 1; }
           tar -xf "$W/zig.tar.xz" -C "$W" 2>"$W/tar.log" || { grep -m1 . "$W/tar.log" | sed 's/^/::error::TAR /'; exit 1; }
-          printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
+          printf '#!/data/data/com.termux/files/usr/bin/sh\nv=$(sed -n "s/^ro.build.version.sdk=//p" /system/build.prop 2>/dev/null | head -1)\necho ${v:-29}\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
