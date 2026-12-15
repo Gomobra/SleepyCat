@@ -30,15 +30,13 @@ jobs:
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz" 2>"$W/zigdl.log" || { grep -m1 . "$W/zigdl.log" | sed 's/^/::error::ZIGDL /'; exit 1; }
-          echo "::warning::STAGE curl-ok"
           tar -xf "$W/zig.tar.xz" -C "$W" 2>"$W/tar.log" || { grep -m1 . "$W/tar.log" | sed 's/^/::error::TAR /'; exit 1; }
-          echo "::warning::STAGE tar-ok"
           printf '#!/data/data/com.termux/files/usr/bin/sh\necho 33\n' > /data/data/com.termux/files/usr/bin/getprop
           chmod +x /data/data/com.termux/files/usr/bin/getprop
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
           cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
-          if command -v clang >/dev/null 2>&1; then echo "::warning::STAGE cc-clang-asli"; else
+          if command -v clang >/dev/null 2>&1; then true; else
           cat > /data/data/com.termux/files/usr/bin/cc <<'CCEOF'
           #!/data/data/com.termux/files/usr/bin/sh
           P=/data/data/com.termux/files/usr
@@ -52,21 +50,15 @@ jobs:
           CCEOF
           chmod +x /data/data/com.termux/files/usr/bin/cc
           fi
-          echo "::warning::STAGE cc-ok"
           for f in crtbegin_static.o crtbeginS.o crti.o crtn.o crt1.o Scrt1.o rcrt1.o; do
             if [ ! -f "/data/data/com.termux/files/usr/lib/$f" ] && [ -f /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o ]; then
               cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
             fi
           done
-          echo "::warning::STAGE crt-ok"
-          echo "::warning::STAGE libc-skip-prefix"
-          echo "::warning::STAGE libc-ok"
           LIBM_SRC=/system/lib64/libm.so
           [ -e "$LIBM_SRC" ] || LIBM_SRC=/system/lib64/libc.so
-          ls -l "$LIBM_SRC" 2>&1 | sed 's/^/::warning::LIBMSRC /' || true
           S="$W/sysroot"
           mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
-          echo "::warning::STAGE mkdir-ok"
           for d in "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android" "$S/usr/lib" "$S/lib" /data/data/com.termux/files/usr/lib /data/data/com.termux/files/usr/lib/aarch64-linux-android/33 /data/data/com.termux/files/usr/usr/lib/aarch64-linux-android/33 /data/data/com.termux/files/usr/usr/lib/aarch64-linux-android /data/data/com.termux/files/usr/usr/lib; do
             mkdir -p "$d" 2>/dev/null || true
             cp /system/lib64/libc.so "$d/libc.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
@@ -75,19 +67,14 @@ jobs:
             cp /system/lib64/libpthread.so "$d/libpthread.so" 2>/dev/null || true
             [ "$LIBM_SRC" = /system/lib64/libc.so ] && patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
           done
-          echo "::warning::STAGE loop-ok"
           cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
           cp /data/data/com.termux/files/usr/lib/crt*.o /data/data/com.termux/files/usr/usr/lib/aarch64-linux-android/33/ 2>/dev/null || true
-          echo "::warning::STAGE crtcp-ok"
           ln -sfn /data/data/com.termux/files/usr/include "$S/usr/include" 2> "$W/ln.log" || grep -m1 . "$W/ln.log" | sed 's/^/::warning::LN /'
-          echo "::warning::STAGE sysroot-ok"
-          ls "$S/usr/lib/aarch64-linux-android/33" 2>&1 | sed 's/^/::warning::SYSROOT /' || true
           ls -l /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::LIBC /' || true
           zig version 2>&1 | sed 's/^/::warning::ZIGVER /' || echo "::error::ZIGVER failed"
           cc -print-file-name=crtbegin_dynamic.o 2>&1 | sed 's/^/::warning::CCCRT /' || true
           P=/data/data/com.termux/files/usr
           { echo "include_dir=$P/include"; echo "sys_include_dir=$P/include/aarch64-linux-android"; echo "cc_dir=$P/usr/lib/aarch64-linux-android/33"; echo "crt_dir=$P/usr/lib/aarch64-linux-android/33"; echo "msvc_lib_dir="; echo "kernel32_lib_dir="; echo "darwin_sdk_dir="; } > "$W/repo/libc.txt"
-          echo "::warning::STAGE libctxt-ok"
       - name: Build Native Bionic (pkg zig)
         id: native
         continue-on-error: true
@@ -98,8 +85,6 @@ jobs:
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
           ver=$(zig version 2>/dev/null || echo none)
           echo "pkg zig version: $ver"
-          ls -l /data/data/com.termux/files/usr/lib/libm.so "$W/sysroot/usr/lib/aarch64-linux-android/33/libm.so" /data/data/com.termux/files/usr/lib/aarch64-linux-android/33/libm.so 2>&1 | sed 's/^/::warning::LIBMP /' || true
-          patchelf --print-soname /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::SONAME /' || true
           case "$ver" in
             0.17.*) ;;
             *) exit 21 ;;
@@ -119,8 +104,6 @@ jobs:
           printf 'int main(void){return 0;}\n' > "$W/t.c"
           cc -c "$W/t.c" -o "$W/t.o" 2>"$W/cc.log" && ld.lld -m aarch64linux -dynamic-linker /system/bin/linker64 -o "$W/t2.bin" "$W/t.o" -L/data/data/com.termux/files/usr/lib -lm 2>"$W/lld.log" && echo "::warning::DIRECTLLDPASS" || { grep -m1 . "$W/cc.log" | sed 's/^/::warning::CCFAIL /'; grep -m1 . "$W/lld.log" | sed 's/^/::warning::DIRECTLLDFAIL /'; }
           grep -c 'system/lib64' "$W/native.log" | sed 's/^/::warning::SYSLIBCOUNT /' || true
-          grep -o '\-L[^ ]*' "$W/native.log" | sort -u | head -8 | sed 's|^|::warning::LDIR |' || true
-          zig libc 2>&1 | sed 's/^/::warning::LIBCINFO /' | head -12 || true
           cat "$W/native.log"
           grep -m1 "error:" "$W/native.log" | sed 's/^/::error::/' || true
           grep -E -m1 "^[^ ].*\.zig:[0-9]+:[0-9]+: error:" "$W/native.log" | sed 's/^/::warning::LOC /' || true
