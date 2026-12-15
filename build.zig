@@ -13,6 +13,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.abi.isAndroid()) {
         exe.pie = true;
         exe.linkage = .dynamic;
+        exe.link_z_max_page_size = 16384;
         const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
         mod.addLibraryPath(b.graph.cwdRelativePath("/system/lib64"));
         mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));

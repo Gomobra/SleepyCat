@@ -129,8 +129,7 @@ jobs:
       - name: Smoke binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          command -v termux-elf-cleaner >/dev/null 2>&1 && termux-elf-cleaner zig-out/bin/sleepycat 2>&1 | sed 's/^/::warning::CLEANER /' || echo "::warning::CLEANER missing"
-          llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP' | sed 's/^/::warning::ELF /' || true
+          llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP|RELRO' | sed 's/^/::warning::ELF /' || true
           set +e
           ./zig-out/bin/sleepycat >/dev/null 2>&1; echo "::warning::NOARGSRC=$?"
           LD_LIBRARY_PATH=/system/lib64 ./zig-out/bin/sleepycat eval "40+2" >/dev/null 2>&1; echo "::warning::LDRC=$?"
