@@ -130,13 +130,57 @@ jobs:
         run: |
           cd /data/data/com.termux/files/usr/work/repo
           llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP|RELRO' | sed 's/^/::warning::ELF /' || true
+          W=/data/data/com.termux/files/usr/work
           set +e
           ./zig-out/bin/sleepycat >/dev/null 2>&1; echo "::warning::NOARGSRC=$?"
-          LD_DEBUG=all ./zig-out/bin/sleepycat eval "40+2" >"$W/ld.log" 2>&1; echo "::warning::LDDBGRC=$?"
-          head -5 "$W/ld.log" | tr '\n' ';' | sed 's/^/::warning::LDDEBUG /'
-          mkdir -p "$W/tp/src"
-          zig init -m "$W/tp/src" >/dev/null 2>&1 || zig init "$W/tp" >/dev/null 2>&1 || true
-          ls "$W/tp" "$W/tp/src" 2>&1 | head -12 | tr '\n' ';' | sed 's/^/::warning::TPLIST /'
-          echo "::warning::TPINIT=$?"
+          rm -rf "$W/tp"; zig init "$W/tp" >"$W/tpinit.log" 2>&1; echo "::warning::TPINIT=$?"
+          printf 'pub fn main() void {}\n' > "$W/tp/src/main.zig"
+          cp libc.txt "$W/tp/libc.txt" 2>/dev/null || true
+          cat > "$W/tp/build.zig" <<'TPEOF'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const mod = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+              const exe = b.addExecutable(.{ .name = "tp", .root_module = mod });
+              if (target.result.abi.isAndroid()) {
+                  exe.pie = true;
+                  exe.linkage = .dynamic;
+                  exe.link_z_max_page_size = 16384;
+                  const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
+                  mod.addLibraryPath(b.graph.cwdRelativePath("/system/lib64"));
+                  mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));
+                  if (std.Io.Dir.cwd().access(b.graph.io, "libc.txt", .{})) |_| {
+                      exe.setLibCFile(b.path("libc.txt"));
+                  } else |_| {}
+                  exe.bundle_compiler_rt = false;
+                  const clang_base = b.fmt("{s}/lib/clang", .{prefix});
+                  var best_rt_dir: ?[]const u8 = null;
+                  var best_ver: u32 = 0;
+                  if (std.Io.Dir.openDirAbsolute(b.graph.io, clang_base, .{ .iterate = true })) |tmp| {
+                      var dir = tmp;
+                      defer dir.close(b.graph.io);
+                      var it = dir.iterate();
+                      while (it.next(b.graph.io) catch null) |entry| {
+                          if (entry.kind != .directory) continue;
+                          const ver = std.fmt.parseInt(u32, entry.name, 10) catch continue;
+                          const rt_dir = b.fmt("{s}/{s}/lib/linux", .{ clang_base, entry.name });
+                          var rt_dir_obj = std.Io.Dir.openDirAbsolute(b.graph.io, rt_dir, .{}) catch continue;
+                          defer rt_dir_obj.close(b.graph.io);
+                          rt_dir_obj.access(b.graph.io, "libclang_rt.builtins-aarch64-android.a", .{}) catch continue;
+                          if (ver >= best_ver) { best_ver = ver; best_rt_dir = rt_dir; }
+                      }
+                      if (best_rt_dir) |d| {
+                          mod.addLibraryPath(b.graph.cwdRelativePath(d));
+                          mod.linkSystemLibrary("clang_rt.builtins-aarch64-android", .{});
+                      }
+                  } else |_| {}
+              }
+              b.installArtifact(exe);
+          }
+          TPEOF
+          (cd "$W/tp" && zig build -Doptimize=ReleaseFast >"$W/tpbuild.log" 2>&1); echo "::warning::TPBUILD=$?"
+          grep -m1 'error:' "$W/tpbuild.log" | sed 's/^/::warning::TPERR /'
+          "$W/tp/zig-out/bin/tp"; echo "::warning::TPRC=$?"
           set -e
           zig-out/bin/sleepycat eval "40+2"
