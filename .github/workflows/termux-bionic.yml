@@ -182,5 +182,26 @@ jobs:
           (cd "$W/tp" && ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache" ZIG_LOCAL_CACHE_DIR="$W/tp/.zig-cache" zig build -Doptimize=ReleaseFast >"$W/tpbuild.log" 2>&1); echo "::warning::TPBUILD=$?"
           grep -m1 'error:' "$W/tpbuild.log" | sed 's/^/::warning::TPERR /'
           "$W/tp/zig-out/bin/tp"; echo "::warning::TPRC=$?"
+          cat > "$W/tp/src/main.zig" <<'MAINEOF'
+          const std = @import("std");
+          pub fn main(init: std.process.Init) !void {
+              const io = init.io;
+              const gpa = init.gpa;
+              var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
+              defer it.deinit();
+              var args_list: std.ArrayList([]const u8) = .empty;
+              defer args_list.deinit(gpa);
+              while (it.next()) |a| {
+                  try args_list.append(gpa, try init.arena.allocator().dupe(u8, a));
+              }
+              var stdout_buf: [8192]u8 = undefined;
+              var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+              try stdout.interface.print("tiny2 args={d}\n", .{args_list.items.len});
+              try stdout.interface.flush();
+          }
+          MAINEOF
+          (cd "$W/tp" && ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache" ZIG_LOCAL_CACHE_DIR="$W/tp/.zig-cache" zig build -Doptimize=ReleaseFast >"$W/tpbuild2.log" 2>&1); echo "::warning::TPBUILD2=$?"
+          grep -m1 'error:' "$W/tpbuild2.log" | sed 's/^/::warning::TPERR2 /'
+          "$W/tp/zig-out/bin/tp"; echo "::warning::TP2RC=$?"
           set -e
           zig-out/bin/sleepycat eval "40+2"
