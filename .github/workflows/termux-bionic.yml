@@ -16,7 +16,7 @@ jobs:
           { grep -q 'packages.termux.dev' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || echo 'deb https://packages.termux.dev/apt/termux-main stable main' >> /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list; } 2>/dev/null || true
           for i in 1 2 3 4 5 6 7 8; do timeout 120 pkg update -y && break || sleep 15; done
           for i in 1 2 3 4 5 6 7 8; do timeout 300 pkg install -y git curl xz-utils && break || sleep 15; done
-          for i in 1 2 3 4; do timeout 300 pkg install -y zig ndk-sysroot patchelf clang termux-elf-cleaner && break || sleep 15; done
+          for i in 1 2 3 4; do timeout 300 pkg install -y zig ndk-sysroot patchelf clang termux-elf-cleaner strace && break || sleep 15; done
           command -v zig >/dev/null 2>&1 && echo "::warning::PKGZIG ok" || echo "::warning::PKGZIG MISSING"
           command -v clang >/dev/null 2>&1 && echo "::warning::CLANG ok" || echo "::warning::CLANG MISSING"
           W=/data/data/com.termux/files/usr/work
@@ -140,5 +140,9 @@ jobs:
           printf 'int main(void){return 0;}\n' > "$W/t.c"
           cc "$W/t.c" -o "$W/tinyc" 2>"$W/tinyc.log"; echo "::warning::TINYCBUILD=$?"
           "$W/tinyc"; echo "::warning::TINYCRC=$?"
+          tail -1 "$W/tiny.log" | sed 's/^/::warning::TINYLOG /'
+          tail -1 "$W/tinyc.log" | sed 's/^/::warning::TINYCLOG /'
+          strace -o "$W/st.log" ./zig-out/bin/sleepycat eval "40+2" 2>/dev/null; echo "::warning::STRACERC=$?"
+          tail -6 "$W/st.log" | tr '\n' ';' | sed 's/^/::warning::STRACE /'
           set -e
           zig-out/bin/sleepycat eval "40+2"
