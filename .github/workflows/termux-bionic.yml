@@ -133,7 +133,7 @@ jobs:
           W=/data/data/com.termux/files/usr/work
           set +e
           ./zig-out/bin/sleepycat >/dev/null 2>&1; echo "::warning::NOARGSRC=$?"
-          rm -rf "$W/tp"; zig init "$W/tp" >"$W/tpinit.log" 2>&1; echo "::warning::TPINIT=$?"
+          rm -rf "$W/tp"; mkdir -p "$W/tp/src"
           printf 'pub fn main() void {}\n' > "$W/tp/src/main.zig"
           cp libc.txt "$W/tp/libc.txt" 2>/dev/null || true
           cat > "$W/tp/build.zig" <<'TPEOF'
