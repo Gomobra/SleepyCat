@@ -83,8 +83,9 @@ jobs:
           cd "$W/repo"
           export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
+          ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
           ver=$(zig version 2>/dev/null || echo none)
-          echo "pkg zig version: $ver"
+          echo "::warning::ZIGVERUSED $ver"
           case "$ver" in
             0.17.*) ;;
             *) exit 21 ;;
