@@ -16,28 +16,25 @@ jobs:
           { grep -q 'packages.termux.dev' /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list 2>/dev/null || echo 'deb https://packages.termux.dev/apt/termux-main stable main' >> /data/data/com.termux/files/usr/etc/apt/sources.list.d/termux-main.list; } 2>/dev/null || true
           for i in 1 2 3 4 5 6 7 8; do timeout 120 pkg update -y && break || sleep 15; done
           for i in 1 2 3 4 5 6 7 8; do timeout 300 pkg install -y git curl xz-utils && break || sleep 15; done
-          for i in 1 2 3 4; do timeout 300 pkg install -y zig ndk-sysroot patchelf clang termux-elf-cleaner strace && break || sleep 15; done
-          command -v zig >/dev/null 2>&1 && echo "::warning::PKGZIG ok" || echo "::warning::PKGZIG MISSING"
-          command -v clang >/dev/null 2>&1 && echo "::warning::CLANG ok" || echo "::warning::CLANG MISSING"
+          for i in 1 2 3 4; do timeout 300 pkg install -y ndk-sysroot patchelf clang && break || sleep 15; done
           W=/data/data/com.termux/files/usr/work
           mkdir -p "$W"
           timeout 180 git clone --depth 1 "https://github.com/${{ github.repository }}.git" "$W/repo" 2>"$W/git.log" || curl --retry 3 --retry-delay 5 --max-time 180 -fsSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/master" -o "$W/src.tar.gz"
-          grep -m1 . "$W/git.log" 2>/dev/null | sed 's/^/::warning::GIT /' || true
           if [ -f "$W/src.tar.gz" ]; then tar -xzf "$W/src.tar.gz" -C "$W/repo" --strip-components=1; fi
-          ls "$W/repo" >/dev/null 2>&1 || echo "::warning::REPO missing"
       - name: Pasang Zig 0.17.1
         run: |
           W=/data/data/com.termux/files/usr/work
+          P=/data/data/com.termux/files/usr
           mkdir -p "$W"
-          curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz" 2>"$W/zigdl.log" || { grep -m1 . "$W/zigdl.log" | sed 's/^/::error::ZIGDL /'; exit 1; }
-          tar -xf "$W/zig.tar.xz" -C "$W" 2>"$W/tar.log" || { grep -m1 . "$W/tar.log" | sed 's/^/::error::TAR /'; exit 1; }
-          printf '#!/data/data/com.termux/files/usr/bin/sh\nv=$(sed -n "s/^ro.build.version.sdk=//p" /system/build.prop 2>/dev/null | head -1)\necho ${v:-29}\n' > /data/data/com.termux/files/usr/bin/getprop
-          chmod +x /data/data/com.termux/files/usr/bin/getprop
+          curl --retry 5 --retry-all-errors -fsSL https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz -o "$W/zig.tar.xz"
+          tar -xf "$W/zig.tar.xz" -C "$W"
+          printf '#!/data/data/com.termux/files/usr/bin/sh\nv=$(sed -n "s/^ro.build.version.sdk=//p" /system/build.prop 2>/dev/null | head -1)\necho ${v:-29}\n' > $P/bin/getprop
+          chmod +x $P/bin/getprop
           mkdir -p /system/bin /usr/local/bin 2>/dev/null || true
-          cp /data/data/com.termux/files/usr/bin/getprop /system/bin/getprop 2>/dev/null || true
-          cp /data/data/com.termux/files/usr/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
-          if command -v clang >/dev/null 2>&1; then true; else
-          cat > /data/data/com.termux/files/usr/bin/cc <<'CCEOF'
+          cp $P/bin/getprop /system/bin/getprop 2>/dev/null || true
+          cp $P/bin/getprop /usr/local/bin/getprop 2>/dev/null || true
+          if ! command -v clang >/dev/null 2>&1; then
+          cat > $P/bin/cc <<'CCEOF'
           #!/data/data/com.termux/files/usr/bin/sh
           P=/data/data/com.termux/files/usr
           for a in "$@"; do
@@ -48,34 +45,26 @@ jobs:
           printf '#include <...> search starts here:\n %s/include\nEnd of search list.\n' "$P" >&2
           exit 0
           CCEOF
-          chmod +x /data/data/com.termux/files/usr/bin/cc
+          chmod +x $P/bin/cc
           fi
           for f in crtbegin_static.o crtbeginS.o crti.o crtn.o crt1.o Scrt1.o rcrt1.o; do
-            if [ ! -f "/data/data/com.termux/files/usr/lib/$f" ] && [ -f /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o ]; then
-              cp /data/data/com.termux/files/usr/lib/crtbegin_dynamic.o "/data/data/com.termux/files/usr/lib/$f" 2>/dev/null || true
+            if [ ! -f "$P/lib/$f" ] && [ -f $P/lib/crtbegin_dynamic.o ]; then
+              cp $P/lib/crtbegin_dynamic.o "$P/lib/$f" 2>/dev/null || true
             fi
           done
           LIBM_SRC=/system/lib64/libm.so
           [ -e "$LIBM_SRC" ] || LIBM_SRC=/system/lib64/libc.so
-          S="$W/sysroot"
-          mkdir -p "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android"
-          for d in "$S/usr/lib/aarch64-linux-android/33" "$S/usr/lib/aarch64-linux-android" "$S/usr/lib" "$S/lib" /data/data/com.termux/files/usr/lib /data/data/com.termux/files/usr/lib/aarch64-linux-android/33 /data/data/com.termux/files/usr/usr/lib/aarch64-linux-android/33 /data/data/com.termux/files/usr/usr/lib/aarch64-linux-android /data/data/com.termux/files/usr/usr/lib; do
+          for d in $P/usr/lib/aarch64-linux-android/33 $P/lib $P/lib/aarch64-linux-android/33; do
             mkdir -p "$d" 2>/dev/null || true
-            cp /system/lib64/libc.so "$d/libc.so" 2>&1 | sed "s|^|::warning::CP $d |" || true
-            cp "$LIBM_SRC" "$d/libm.so" 2>&1 | sed "s|^|::warning::CPM $d |" || true
+            cp /system/lib64/libc.so "$d/libc.so" 2>/dev/null || true
+            cp "$LIBM_SRC" "$d/libm.so" 2>/dev/null || true
             cp /system/lib64/libdl.so "$d/libdl.so" 2>/dev/null || true
             cp /system/lib64/libpthread.so "$d/libpthread.so" 2>/dev/null || true
             [ "$LIBM_SRC" = /system/lib64/libc.so ] && patchelf --set-soname libm.so "$d/libm.so" 2>/dev/null || true
           done
-          cp /data/data/com.termux/files/usr/lib/crt*.o "$S/usr/lib/aarch64-linux-android/33/" 2>/dev/null || true
-          cp /data/data/com.termux/files/usr/lib/crt*.o /data/data/com.termux/files/usr/usr/lib/aarch64-linux-android/33/ 2>/dev/null || true
-          ln -sfn /data/data/com.termux/files/usr/include "$S/usr/include" 2> "$W/ln.log" || grep -m1 . "$W/ln.log" | sed 's/^/::warning::LN /'
-          ls -l /data/data/com.termux/files/usr/lib/libm.so 2>&1 | sed 's/^/::warning::LIBC /' || true
-          zig version 2>&1 | sed 's/^/::warning::ZIGVER /' || echo "::error::ZIGVER failed"
-          cc -print-file-name=crtbegin_dynamic.o 2>&1 | sed 's/^/::warning::CCCRT /' || true
-          P=/data/data/com.termux/files/usr
+          cp $P/lib/crt*.o $P/usr/lib/aarch64-linux-android/33/ 2>/dev/null || true
           { echo "include_dir=$P/include"; echo "sys_include_dir=$P/include/aarch64-linux-android"; echo "cc_dir=$P/usr/lib/aarch64-linux-android/33"; echo "crt_dir=$P/usr/lib/aarch64-linux-android/33"; echo "msvc_lib_dir="; echo "kernel32_lib_dir="; echo "darwin_sdk_dir="; } > "$W/repo/libc.txt"
-      - name: Build Native Bionic (pkg zig)
+      - name: Build Native Bionic
         id: native
         continue-on-error: true
         run: |
@@ -85,37 +74,13 @@ jobs:
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
           ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
           ver=$(zig version 2>/dev/null || echo none)
-          echo "::warning::ZIGVERUSED $ver"
           case "$ver" in
             0.17.*) ;;
             *) exit 21 ;;
           esac
-          awk '/pub fn main\(min:/ {print; print "    std.debug.print(\"MARK0\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
-          awk '/const io = threaded.io\(\);/ {print; print "    std.debug.print(\"MARKT\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
-          awk '/var it = try std.process.Args.Iterator.initAllocator/ {print; print "    std.debug.print(\"MARKI\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
-          awk '/try args_list.append\(gpa, a\);/ {print; print "        std.debug.print(\"MARKL\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
-          awk '/const args = args_list.items;/ {print; print "    std.debug.print(\"MARK1\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
-          grep -c MARK src/main.zig | sed 's/^/::warning::MARKCOUNT /'
-          awk '/const w = &stdout.interface;/ {print; print "    std.debug.print(\"MARK2\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
-          awk '/if \(args.len < 2\) \{/ {print; print "        std.debug.print(\"MARK3\\n\", .{});"; next} {print}' src/main.zig > src/main.zig.tmp && mv src/main.zig.tmp src/main.zig
           rc=0
-          export ZIG_VERBOSE_LINK=1
-          export LIBRARY_PATH="/system/lib64:/data/data/com.termux/files/usr/lib:$LIBRARY_PATH"
           zig build -Doptimize=ReleaseFast >"$W/native.log" 2>&1 || rc=$?
-          grep -m1 'lld' "$W/native.log" | cut -c1-450 | sed 's/^/::warning::LINKLINE /' || true
-          grep 'ld\.lld' "$W/native.log" | grep -m1 '\-lm' | cut -c1-900 | sed 's/^/::warning::EXELINE /' || true
-          printf 'pub fn main() void {}\n' > "$W/t.zig"
-          ZIG_VERBOSE_LINK=1 zig build-exe "$W/t.zig" -lc -L=/system/lib64 -L=/data/data/com.termux/files/usr/usr/lib/aarch64-linux-android/33 -femit-bin="$W/t.bin" 2>"$W/t.log" && echo "::warning::TINYEXEPASS" || grep -m1 'error:' "$W/t.log" | sed 's/^/::warning::TINYEXEFAIL /'
-          grep 'ld\.lld' "$W/t.log" | grep -m1 '\-lm' | cut -c1-950 | sed 's/^/::warning::TINYLINE /' || true
-          tr ' ' '\n' < "$W/t.log" | grep -E '^-L|^--sysroot' | sort -u | head -10 | sed 's/^/::warning::TOK /' || true
-          grep -c '\-static' "$W/native.log" | sed 's/^/::warning::STATICCOUNT /' || true
-          ZIG_VERBOSE_LINK=1 zig build-exe "$W/t.zig" -lc -dynamic -L/system/lib64 -femit-bin="$W/t3.bin" 2>"$W/t3.log" && echo "::warning::TINYDYNPASS" || grep -m1 'error:' "$W/t3.log" | sed 's/^/::warning::TINYDYNFAIL /'
-          printf 'int main(void){return 0;}\n' > "$W/t.c"
-          cc -c "$W/t.c" -o "$W/t.o" 2>"$W/cc.log" && ld.lld -m aarch64linux -dynamic-linker /system/bin/linker64 -o "$W/t2.bin" "$W/t.o" -L/data/data/com.termux/files/usr/lib -lm 2>"$W/lld.log" && echo "::warning::DIRECTLLDPASS" || { grep -m1 . "$W/cc.log" | sed 's/^/::warning::CCFAIL /'; grep -m1 . "$W/lld.log" | sed 's/^/::warning::DIRECTLLDFAIL /'; }
-          grep -c 'system/lib64' "$W/native.log" | sed 's/^/::warning::SYSLIBCOUNT /' || true
-          cat "$W/native.log"
           grep -m1 "error:" "$W/native.log" | sed 's/^/::error::/' || true
-          grep -E -m1 "^[^ ].*\.zig:[0-9]+:[0-9]+: error:" "$W/native.log" | sed 's/^/::warning::LOC /' || true
           if [ $rc -ne 0 ]; then
             if grep -qi "incompatible\|fingerprint" "$W/native.log"; then exit 11; fi
             if grep -q "unable to provide libc" "$W/native.log"; then exit 14; fi
@@ -130,85 +95,10 @@ jobs:
           W=/data/data/com.termux/files/usr/work
           cd "$W/repo"
           ln -sf "$W/zig-aarch64-linux-0.17.1/zig" /data/data/com.termux/files/usr/bin/zig
-          zig version
           export ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache"
           export ZIG_LOCAL_CACHE_DIR="$W/repo/.zig-cache"
           zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
       - name: Smoke binary
         run: |
           cd /data/data/com.termux/files/usr/work/repo
-          llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP|RELRO' | sed 's/^/::warning::ELF /' || true
-          W=/data/data/com.termux/files/usr/work
-          set +e
-          ./zig-out/bin/sleepycat >"$W/out.log" 2>&1; echo "::warning::NOARGSRC=$?"
-          grep MARK "$W/out.log" | tr '\n' ';' | sed 's/^/::warning::MARKS /'
-          rm -rf "$W/tp"; mkdir -p "$W/tp/src"
-          printf 'pub fn main() void {}\n' > "$W/tp/src/main.zig"
-          cp libc.txt "$W/tp/libc.txt" 2>/dev/null || true
-          cat > "$W/tp/build.zig" <<'TPEOF'
-          const std = @import("std");
-          pub fn build(b: *std.Build) void {
-              const target = b.standardTargetOptions(.{});
-              const optimize = b.standardOptimizeOption(.{});
-              const mod = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
-              const exe = b.addExecutable(.{ .name = "tp", .root_module = mod });
-              if (target.result.abi.isAndroid()) {
-                  exe.pie = true;
-                  exe.linkage = .dynamic;
-                  exe.link_z_max_page_size = 16384;
-                  const prefix = b.graph.environ_map.get("PREFIX") orelse "/data/data/com.termux/files/usr";
-                  mod.addLibraryPath(b.graph.cwdRelativePath("/system/lib64"));
-                  mod.addLibraryPath(b.graph.cwdRelativePath(b.fmt("{s}/lib", .{prefix})));
-                  if (std.Io.Dir.cwd().access(b.graph.io, "libc.txt", .{})) |_| {
-                      exe.setLibCFile(b.path("libc.txt"));
-                  } else |_| {}
-                  exe.bundle_compiler_rt = false;
-                  const clang_base = b.fmt("{s}/lib/clang", .{prefix});
-                  var best_rt_dir: ?[]const u8 = null;
-                  var best_ver: u32 = 0;
-                  if (std.Io.Dir.openDirAbsolute(b.graph.io, clang_base, .{ .iterate = true })) |tmp| {
-                      var dir = tmp;
-                      defer dir.close(b.graph.io);
-                      var it = dir.iterate();
-                      while (it.next(b.graph.io) catch null) |entry| {
-                          if (entry.kind != .directory) continue;
-                          const ver = std.fmt.parseInt(u32, entry.name, 10) catch continue;
-                          const rt_dir = b.fmt("{s}/{s}/lib/linux", .{ clang_base, entry.name });
-                          var rt_dir_obj = std.Io.Dir.openDirAbsolute(b.graph.io, rt_dir, .{}) catch continue;
-                          defer rt_dir_obj.close(b.graph.io);
-                          rt_dir_obj.access(b.graph.io, "libclang_rt.builtins-aarch64-android.a", .{}) catch continue;
-                          if (ver >= best_ver) { best_ver = ver; best_rt_dir = rt_dir; }
-                      }
-                      if (best_rt_dir) |d| {
-                          mod.addLibraryPath(b.graph.cwdRelativePath(d));
-                          mod.linkSystemLibrary("clang_rt.builtins-aarch64-android", .{});
-                      }
-                  } else |_| {}
-              }
-              b.installArtifact(exe);
-          }
-          TPEOF
-          (cd "$W/tp" && ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache" ZIG_LOCAL_CACHE_DIR="$W/tp/.zig-cache" zig build -Doptimize=ReleaseFast >"$W/tpbuild.log" 2>&1); echo "::warning::TPBUILD=$?"
-          grep -m1 'error:' "$W/tpbuild.log" | sed 's/^/::warning::TPERR /'
-          "$W/tp/zig-out/bin/tp"; echo "::warning::TPRC=$?"
-          cat > "$W/tp/src/main.zig" <<'MAINEOF'
-          const std = @import("std");
-          pub fn main(min: std.process.Init.Minimal) !void {
-              var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
-              defer threaded.deinit();
-              const io = threaded.io();
-              var it = try std.process.Args.Iterator.initAllocator(min.args, std.heap.smp_allocator);
-              defer it.deinit();
-              var n: usize = 0;
-              while (it.next()) |_| n += 1;
-              var stdout_buf: [8192]u8 = undefined;
-              var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
-              try stdout.interface.print("tiny2 args={d}\n", .{n});
-              try stdout.interface.flush();
-          }
-          MAINEOF
-          (cd "$W/tp" && ZIG_GLOBAL_CACHE_DIR="$W/zig-global-cache" ZIG_LOCAL_CACHE_DIR="$W/tp/.zig-cache" zig build -Doptimize=ReleaseFast >"$W/tpbuild2.log" 2>&1); echo "::warning::TPBUILD2=$?"
-          grep -m1 'error:' "$W/tpbuild2.log" | sed 's/^/::warning::TPERR2 /'
-          "$W/tp/zig-out/bin/tp"; echo "::warning::TP2RC=$?"
-          set -e
           zig-out/bin/sleepycat eval "40+2"
