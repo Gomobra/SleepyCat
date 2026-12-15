@@ -132,7 +132,11 @@ jobs:
           llvm-readelf -l -d zig-out/bin/sleepycat 2>/dev/null | grep -E 'TLS|INTERP|RELRO' | sed 's/^/::warning::ELF /' || true
           set +e
           ./zig-out/bin/sleepycat >/dev/null 2>&1; echo "::warning::NOARGSRC=$?"
-          LD_LIBRARY_PATH=/system/lib64 ./zig-out/bin/sleepycat eval "40+2" >/dev/null 2>&1; echo "::warning::LDRC=$?"
-          strings ./zig-out/bin/sleepycat | grep -m1 linker | sed 's/^/::warning::INTERPSTR /'
+          LD_DEBUG=all ./zig-out/bin/sleepycat eval "40+2" >"$W/ld.log" 2>&1; echo "::warning::LDDBGRC=$?"
+          head -5 "$W/ld.log" | tr '\n' ';' | sed 's/^/::warning::LDDEBUG /'
+          mkdir -p "$W/tp/src"
+          zig init -m "$W/tp/src" >/dev/null 2>&1 || zig init "$W/tp" >/dev/null 2>&1 || true
+          ls "$W/tp" "$W/tp/src" 2>&1 | head -12 | tr '\n' ';' | sed 's/^/::warning::TPLIST /'
+          echo "::warning::TPINIT=$?"
           set -e
           zig-out/bin/sleepycat eval "40+2"
