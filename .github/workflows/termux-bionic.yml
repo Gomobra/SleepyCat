@@ -114,7 +114,10 @@ jobs:
           ZIG_VERBOSE_LINK=1 zig build-exe "$W/t.zig" -lc -L=/system/lib64 -L=/data/data/com.termux/files/usr/usr/lib/aarch64-linux-android/33 -femit-bin="$W/t.bin" 2>"$W/t.log" && echo "::warning::TINYEXEPASS" || grep -m1 'error:' "$W/t.log" | sed 's/^/::warning::TINYEXEFAIL /'
           grep 'ld\.lld' "$W/t.log" | grep -m1 '\-lm' | cut -c1-950 | sed 's/^/::warning::TINYLINE /' || true
           tr ' ' '\n' < "$W/t.log" | grep -E '^-L|^--sysroot' | sort -u | head -10 | sed 's/^/::warning::TOK /' || true
-          zig build-obj "$W/t.zig" -femit-bin="$W/t.o" 2>/dev/null && ld.lld -m aarch64linux -o "$W/t2.bin" "$W/t.o" -L/system/lib64 -lm 2>"$W/lld.log" && echo "::warning::DIRECTLLDPASS" || grep -m1 . "$W/lld.log" | sed 's/^/::warning::DIRECTLLDFAIL /'
+          grep -c '\-static' "$W/native.log" | sed 's/^/::warning::STATICCOUNT /' || true
+          ZIG_VERBOSE_LINK=1 zig build-exe "$W/t.zig" -lc -dynamic -L/system/lib64 -femit-bin="$W/t3.bin" 2>"$W/t3.log" && echo "::warning::TINYDYNPASS" || grep -m1 'error:' "$W/t3.log" | sed 's/^/::warning::TINYDYNFAIL /'
+          printf 'int main(void){return 0;}\n' > "$W/t.c"
+          cc -c "$W/t.c" -o "$W/t.o" 2>"$W/cc.log" && ld.lld -m aarch64linux -dynamic-linker /system/bin/linker64 -o "$W/t2.bin" "$W/t.o" -L/data/data/com.termux/files/usr/lib -lm 2>"$W/lld.log" && echo "::warning::DIRECTLLDPASS" || { grep -m1 . "$W/cc.log" | sed 's/^/::warning::CCFAIL /'; grep -m1 . "$W/lld.log" | sed 's/^/::warning::DIRECTLLDFAIL /'; }
           grep -c 'system/lib64' "$W/native.log" | sed 's/^/::warning::SYSLIBCOUNT /' || true
           grep -o '\-L[^ ]*' "$W/native.log" | sort -u | head -8 | sed 's|^|::warning::LDIR |' || true
           zig libc 2>&1 | sed 's/^/::warning::LIBCINFO /' | head -12 || true
