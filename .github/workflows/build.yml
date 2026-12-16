@@ -60,11 +60,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sleepycat-linux
-          path: dist/
+          path: repo/dist/
   windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: repo
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        working-directory: .
+        run: git clone --branch master --depth 1 "https://github.com/${{ github.repository }}.git" repo
       - name: Install Zig 0.17.1
         run: |
           Invoke-WebRequest -Uri https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -OutFile $env:TEMP\zig.zip
@@ -85,4 +90,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: sleepycat-windows
-          path: dist/
+          path: repo/dist/
