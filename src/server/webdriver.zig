@@ -2,6 +2,7 @@ const std = @import("std");
 const dom = @import("../dom/dom.zig");
 const js = @import("../js/engine.zig");
 const page_mod = @import("../browser/page.zig");
+const render = @import("../render/render.zig");
 
 const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
 
@@ -160,6 +161,21 @@ fn numVal(f: f64) std.json.Value {
     if (f == @floor(f) and f >= -9.0e15 and f <= 9.0e15) return .{ .integer = @intFromFloat(f) };
     return .{ .float = f };
 }
+fn numF(v: std.json.Value) f64 {
+    return switch (v) {
+        .integer => @floatFromInt(v.integer),
+        .float => v.float,
+        else => 0,
+    };
+}
+fn windowRect(alloc: std.mem.Allocator, page: *page_mod.Page) !Response {
+    var m = std.json.ObjectMap.empty;
+    try m.put(alloc, "x", numVal(0));
+    try m.put(alloc, "y", numVal(0));
+    try m.put(alloc, "width", numVal(@floatFromInt(page.viewport_w)));
+    try m.put(alloc, "height", numVal(@floatFromInt(page.viewport_h)));
+    return okResp(alloc, .{ .object = m });
+}
 
 fn handleRequest(state: *State, method: []const u8, path_in: []const u8, body: []const u8) !Response {
     state.lock.lock(state.io) catch {};
@@ -264,6 +280,21 @@ fn handleSession(state: *State, method: []const u8, tail: []const u8, params: st
         return okResp(alloc, .{ .array = arr });
     }
     if (std.mem.eql(u8, tail, "/window") and std.mem.eql(u8, method, "POST")) return nullResp(alloc);
+    if (std.mem.eql(u8, tail, "/window/rect")) {
+        if (std.mem.eql(u8, method, "POST")) {
+            const w = numF(objGet(params, "width"));
+            const h = numF(objGet(params, "height"));
+            if (w > 0 and h > 0) page.setViewport(@intFromFloat(w), @intFromFloat(h)) catch {};
+        } else if (!std.mem.eql(u8, method, "GET")) return errResp(alloc, 405, "unknown method", "endpoint not implemented");
+        return windowRect(alloc, page);
+    }
+    if (std.mem.eql(u8, tail, "/window/maximize") and std.mem.eql(u8, method, "POST")) {
+        page.setViewport(1920, 1080) catch {};
+        return windowRect(alloc, page);
+    }
+    if ((std.mem.eql(u8, tail, "/window/minimize") or std.mem.eql(u8, tail, "/window/fullscreen")) and std.mem.eql(u8, method, "POST")) {
+        return windowRect(alloc, page);
+    }
     if (std.mem.startsWith(u8, tail, "/timeouts")) return nullResp(alloc);
     if (std.mem.eql(u8, tail, "/refresh") and std.mem.eql(u8, method, "POST")) {
         const url = page.url;
@@ -285,12 +316,42 @@ fn handleSession(state: *State, method: []const u8, tail: []const u8, params: st
             try m.put(alloc, "name", .{ .string = c.name });
             try m.put(alloc, "value", .{ .string = c.value });
             try m.put(alloc, "path", .{ .string = c.path });
-            try m.put(alloc, "domain", .{ .string = "" });
+            try m.put(alloc, "domain", .{ .string = c.domain });
             try m.put(alloc, "secure", .{ .bool = c.secure });
             try m.put(alloc, "httpOnly", .{ .bool = c.http_only });
             try arr.append(.{ .object = m });
         }
         return okResp(alloc, .{ .array = arr });
+    }
+    if (std.mem.eql(u8, tail, "/cookie") and std.mem.eql(u8, method, "POST")) {
+        const c = objGet(params, "cookie");
+        const name = strVal(objGet(c, "name"));
+        if (name.len > 0) {
+            const path_v = strVal(objGet(c, "path"));
+            try page.ctx.cookies.append(alloc, .{
+                .name = name,
+                .value = strVal(objGet(c, "value")),
+                .domain = strVal(objGet(c, "domain")),
+                .path = if (path_v.len > 0) path_v else "/",
+                .secure = objGet(c, "secure") == .bool and objGet(c, "secure").bool,
+                .http_only = objGet(c, "httpOnly") == .bool and objGet(c, "httpOnly").bool,
+            });
+        }
+        return nullResp(alloc);
+    }
+    if (std.mem.eql(u8, tail, "/cookie") and std.mem.eql(u8, method, "DELETE")) {
+        page.ctx.cookies.clearRetainingCapacity();
+        return nullResp(alloc);
+    }
+    if (std.mem.startsWith(u8, tail, "/cookie/") and std.mem.eql(u8, method, "DELETE")) {
+        const name = tail["/cookie/".len..];
+        var i: usize = 0;
+        while (i < page.ctx.cookies.items.len) {
+            if (std.mem.eql(u8, page.ctx.cookies.items[i].name, name)) {
+                _ = page.ctx.cookies.orderedRemove(i);
+            } else i += 1;
+        }
+        return nullResp(alloc);
     }
     return errResp(alloc, 405, "unknown method", "endpoint not implemented");
 }
@@ -373,6 +434,35 @@ fn handleElement(state: *State, method: []const u8, rest: []const u8, params: st
         const expr = try std.fmt.allocPrint(alloc, "(() => {{ const cs = getComputedStyle(globalThis.__sleepycat_wd_el); const v = cs.getPropertyValue({s}) || cs[{s}]; return v === undefined ? '' : String(v); }})()", .{ try std.json.Stringify.valueAlloc(alloc, prop, .{}), try std.json.Stringify.valueAlloc(alloc, prop, .{}) });
         const v = page.eval(expr) catch return okResp(alloc, .{ .string = "" });
         return okResp(alloc, .{ .string = if (v == .str) v.str else "" });
+    }
+    if (std.mem.eql(u8, tail, "/name") and std.mem.eql(u8, method, "GET")) {
+        return okResp(alloc, .{ .string = node.tag });
+    }
+    if (std.mem.eql(u8, tail, "/selected") and std.mem.eql(u8, method, "GET")) {
+        const sel = if (std.ascii.eqlIgnoreCase(node.tag, "option"))
+            node.hasAttr("selected")
+        else
+            node.getAttr("checked") != null;
+        return okResp(alloc, .{ .bool = sel });
+    }
+    if (std.mem.startsWith(u8, tail, "/property/") and std.mem.eql(u8, method, "GET")) {
+        const prop = tail["/property/".len..];
+        const e = page.ensureEngine() catch return okResp(alloc, .{ .null = {} });
+        _ = js.setProperty(e, .{ .obj = e.global }, "__sleepycat_wd_el", page.wrapNode(node)) catch {};
+        const expr = try std.fmt.allocPrint(alloc, "(() => {{ const v = globalThis.__sleepycat_wd_el[{s}]; return v === undefined ? null : v; }})()", .{try std.json.Stringify.valueAlloc(alloc, prop, .{})});
+        const v = page.eval(expr) catch return okResp(alloc, .{ .null = {} });
+        if (v == .str) return okResp(alloc, .{ .string = v.str });
+        if (v == .bool) return okResp(alloc, .{ .bool = v.bool });
+        if (v == .num) return okResp(alloc, numVal(v.num));
+        return okResp(alloc, .{ .null = {} });
+    }
+    if (std.mem.eql(u8, tail, "/screenshot") and std.mem.eql(u8, method, "GET")) {
+        const r = page.nodeRect(node) orelse return errResp(alloc, 500, "unknown error", "element has no rect");
+        const png = page.captureScreenshotPng(alloc, render.Clip{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }) catch return errResp(alloc, 500, "unknown error", "element screenshot failed");
+        const b64_len = std.base64.standard.Encoder.calcSize(png.len);
+        const b64 = try alloc.alloc(u8, b64_len);
+        _ = std.base64.standard.Encoder.encode(b64, png);
+        return okResp(alloc, .{ .string = b64 });
     }
     return errResp(alloc, 405, "unknown method", "element endpoint not implemented");
 }
