@@ -19,10 +19,13 @@ jobs:
           echo "/tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Native build and test
         run: |
-          zig build
+          zig build -Doptimize=ReleaseFast
+          cp zig-out/bin/sleepycat /tmp/sleepycat-linux-x86_64
           zig build test
       - name: Cross x86_64-linux-gnu
-        run: zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast
+        run: |
+          zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast
+          cp zig-out/bin/sleepycat /tmp/sleepycat-linux-x86_64-gnu
       - name: Cross aarch64-linux-musl
         run: |
           zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseFast
@@ -48,3 +51,38 @@ jobs:
           xwininfo -display :99 -root -tree > /tmp/xwin.txt
           cat /tmp/xwin.txt
           grep -qi sleepycat /tmp/xwin.txt
+      - name: Upload artifacts
+        run: |
+          mkdir -p dist
+          cp /tmp/sleepycat-linux-x86_64 /tmp/sleepycat-linux-x86_64-gnu /tmp/sleepycat-aarch64 dist/
+          mv dist/sleepycat-aarch64 dist/sleepycat-linux-aarch64-musl
+          (cd dist && sha256sum * > SHA256SUMS && ls -l)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sleepycat-linux
+          path: dist/
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.1
+        run: |
+          Invoke-WebRequest -Uri https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -OutFile $env:TEMP\zig.zip
+          Expand-Archive $env:TEMP\zig.zip -DestinationPath $env:TEMP
+          echo "$env:TEMP\zig-x86_64-windows-0.17.1" >> $env:GITHUB_PATH
+      - name: Build and test
+        run: |
+          zig build -Doptimize=ReleaseFast
+          zig build test
+      - name: Smoke eval
+        run: ./zig-out/bin/sleepycat.exe eval "40+2"
+      - name: Upload artifact
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item zig-out\bin\sleepycat.exe dist\sleepycat-windows-x86_64.exe
+          (Get-FileHash dist\sleepycat-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower() + "  sleepycat-windows-x86_64.exe" | Set-Content dist\SHA256SUMS
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sleepycat-windows
+          path: dist/
