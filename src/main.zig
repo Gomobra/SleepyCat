@@ -6,6 +6,7 @@ pub const page = @import("browser/page.zig");
 pub const cdp = @import("server/cdp.zig");
 pub const webdriver = @import("server/webdriver.zig");
 pub const display = @import("display/win32.zig");
+const tui = @import("display/tui.zig");
 pub const x11 = @import("display/x11.zig");
 pub const render = @import("render/render.zig");
 pub const css = @import("render/css.zig");
@@ -124,13 +125,36 @@ pub fn main(min: std.process.Init.Minimal) !void {
             }
         }
         const backend_env = if (std.c.getenv("SLEEPYCAT_DISPLAY_BACKEND")) |p| std.mem.span(p) else "";
-        if (std.mem.eql(u8, backend_env, "x11")) {
+        if (std.mem.eql(u8, backend_env, "tui")) {
+            try tui.run(gpa, io, args[2], gw, gh, cdp_port);
+        } else if (std.mem.eql(u8, backend_env, "x11")) {
             try x11.run(gpa, io, args[2], gw, gh, cdp_port);
         } else if (builtin.os.tag == .windows) {
             try display.run(gpa, io, args[2], gw, gh, cdp_port);
         } else if (builtin.os.tag == .linux) {
             try x11.run(gpa, io, args[2], gw, gh, cdp_port);
         } else return error.UnsupportedPlatform;
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "tui")) {
+        if (args.len < 3) return error.MissingArgument;
+        var gw: u32 = 0;
+        var gh: u32 = 0;
+        var cdp_port: ?u16 = null;
+        var i: usize = 3;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--width") and i + 1 < args.len) {
+                gw = std.fmt.parseInt(u32, args[i + 1], 10) catch 0;
+                i += 1;
+            } else if (std.mem.eql(u8, args[i], "--height") and i + 1 < args.len) {
+                gh = std.fmt.parseInt(u32, args[i + 1], 10) catch 0;
+                i += 1;
+            } else if (std.mem.eql(u8, args[i], "--cdp-port") and i + 1 < args.len) {
+                cdp_port = std.fmt.parseInt(u16, args[i + 1], 10) catch null;
+                i += 1;
+            }
+        }
+        try tui.run(gpa, io, args[2], gw, gh, cdp_port);
         return;
     }
     if (std.mem.eql(u8, args[1], "webdriver")) {

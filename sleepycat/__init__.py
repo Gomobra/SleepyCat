@@ -441,14 +441,15 @@ class Element:
         return bool(self.page.evaluate(f"!!document.querySelector({json.dumps(self.selector)})"))
 
 
-def launch(headless=True, profile=None, executable=None, port=None):
+def launch(headless=True, profile=None, executable=None, port=None, backend=None):
     exe = _find_executable(executable)
     chosen_port = port or _free_port()
-    argv = (
-        [exe, "serve", "--port", str(chosen_port)]
-        if headless
-        else [exe, "gui", "about:blank", "--cdp-port", str(chosen_port)]
-    )
+    if backend == "tui":
+        argv = [exe, "tui", "about:blank", "--cdp-port", str(chosen_port)]
+    elif backend == "headless":
+        argv = [exe, "serve", "--port", str(chosen_port)]
+    else:
+        argv = [exe, "gui", "about:blank", "--cdp-port", str(chosen_port)]
     proc = subprocess.Popen(
         argv,
         stdout=subprocess.DEVNULL,
