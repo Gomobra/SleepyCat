@@ -442,12 +442,15 @@ class Element:
 
 
 def launch(headless=True, profile=None, executable=None, port=None):
-    if not headless:
-        raise NotImplementedError("headed mode is not implemented; renderer pending")
     exe = _find_executable(executable)
     chosen_port = port or _free_port()
+    argv = (
+        [exe, "serve", "--port", str(chosen_port)]
+        if headless
+        else [exe, "gui", "about:blank", "--cdp-port", str(chosen_port)]
+    )
     proc = subprocess.Popen(
-        [exe, "serve", "--port", str(chosen_port)],
+        argv,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -858,12 +861,15 @@ class AsyncElement:
 
 
 async def launch_async(headless=True, profile=None, executable=None, port=None):
-    if not headless:
-        raise NotImplementedError("headed mode is not implemented; use the gui command")
     exe = _find_executable(executable)
     chosen_port = port or _free_port()
+    argv = (
+        [exe, "serve", "--port", str(chosen_port)]
+        if headless
+        else [exe, "gui", "about:blank", "--cdp-port", str(chosen_port)]
+    )
     proc = subprocess.Popen(
-        [exe, "serve", "--port", str(chosen_port)],
+        argv,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

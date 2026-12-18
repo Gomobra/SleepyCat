@@ -32,6 +32,17 @@ pub const Cookie = struct {
     http_only: bool = false,
 };
 
+var gui_lock_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+pub fn guiLock() void {
+    while (gui_lock_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+pub fn guiUnlock() void {
+    gui_lock_state.store(0, .release);
+}
+pub var gui_dirty: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
 pub const Context = struct {
     alloc: std.mem.Allocator,
     io: std.Io,

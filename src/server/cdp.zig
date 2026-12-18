@@ -4,8 +4,16 @@ const js = @import("../js/engine.zig");
 const page_mod = @import("../browser/page.zig");
 const render_mod = @import("../render/render.zig");
 
+pub var adopted_page: ?*page_mod.Page = null;
+pub var adopted_ctx: ?*page_mod.Context = null;
+
+pub fn setAdopted(page: *page_mod.Page, ctx: *page_mod.Context) void {
+    adopted_page = page;
+    adopted_ctx = ctx;
+}
+
 const TargetPage = struct {
-    page: page_mod.Page,
+    page: *page_mod.Page,
     session_id: []const u8,
     target_id: []const u8,
     target_num: u64,
@@ -29,6 +37,7 @@ const State = struct {
     next_node_id: u64 = 1,
     loader_counter: u64 = 1,
     attached: bool = false,
+    adopted: bool = false,
     waiting_debugger: bool = false,
     closed: bool = false,
     current_session: []const u8 = "",
@@ -180,9 +189,17 @@ fn handleConnection(gpa: std.mem.Allocator, io: std.Io, stream: std.Io.net.Strea
     writeAll(&writer.interface, resp_head);
 
     const state = try alloc.create(State);
-    const ctx_ptr = try alloc.create(page_mod.Context);
-    ctx_ptr.* = try page_mod.Context.init(alloc, io);
-    const pg = try page_mod.Page.init(alloc, ctx_ptr, "about:blank");
+    const is_adopted = adopted_page != null and adopted_ctx != null;
+    const ctx_ptr = if (is_adopted) adopted_ctx.? else blk: {
+        const c = try alloc.create(page_mod.Context);
+        c.* = try page_mod.Context.init(alloc, io);
+        break :blk c;
+    };
+    const pg = if (is_adopted) adopted_page.? else blk: {
+        const p = try alloc.create(page_mod.Page);
+        p.* = try page_mod.Page.init(alloc, ctx_ptr, "about:blank");
+        break :blk p;
+    };
     const tp = try alloc.create(TargetPage);
     tp.* = .{
         .page = pg,
@@ -195,7 +212,8 @@ fn handleConnection(gpa: std.mem.Allocator, io: std.Io, stream: std.Io.net.Strea
         .io = io,
         .writer = &writer.interface,
         .ctx = ctx_ptr,
-        .page = &tp.page,
+        .adopted = is_adopted,
+        .page = tp.page,
         .active = tp,
         .by_target = std.StringHashMap(*TargetPage).init(alloc),
         .by_session = std.StringHashMap(*TargetPage).init(alloc),
@@ -395,7 +413,7 @@ fn dispatchMessage(state: *State, text: []const u8) void {
     if (sid.len > 0) {
         if (state.by_session.get(sid)) |tp| {
             state.active = tp;
-            state.page = &tp.page;
+            state.page = tp.page;
             state.session_id = tp.session_id;
         }
     }
@@ -459,6 +477,17 @@ fn announceAttached(state: *State) void {
     });
 }
 fn handleMethod(state: *State, id: std.json.Value, method: []const u8, params: std.json.Value) void {
+    if (state.adopted) {
+        page_mod.guiLock();
+        defer page_mod.guiUnlock();
+        handleMethodInner(state, id, method, params);
+        page_mod.gui_dirty.store(true, .seq_cst);
+        return;
+    }
+    handleMethodInner(state, id, method, params);
+}
+
+fn handleMethodInner(state: *State, id: std.json.Value, method: []const u8, params: std.json.Value) void {
     const eql = std.mem.eql;
     if (eql(u8, method, "Browser.getVersion")) {
         sendResult(state, id, .{
@@ -531,6 +560,21 @@ fn handleMethod(state: *State, id: std.json.Value, method: []const u8, params: s
     }
     if (eql(u8, method, "Target.createTarget")) {
         const url = paramStr(params, "url");
+        if (state.adopted) {
+            if (state.by_session.get("sess-1")) |init_tp| {
+                state.active = init_tp;
+                state.page = init_tp.page;
+                state.session_id = "sess-1";
+            }
+            if (url.len > 0 and !eql(u8, url, "about:blank")) {
+                state.page.goto(url) catch |err| {
+                    sendError(state, id, -32000, @errorName(err));
+                    return;
+                };
+            }
+            sendResult(state, id, .{ .targetId = state.active.target_id });
+            return;
+        }
         const bcid = paramStr(params, "browserContextId");
         const ctx_use: *page_mod.Context = if (bcid.len > 0) (state.contexts.get(bcid) orelse state.ctx) else state.ctx;
         const num = state.next_target_num;
@@ -547,11 +591,16 @@ fn handleMethod(state: *State, id: std.json.Value, method: []const u8, params: s
             sendError(state, id, -32000, "out of memory");
             return;
         };
+        const new_page = state.alloc.create(page_mod.Page) catch {
+            sendError(state, id, -32000, "out of memory");
+            return;
+        };
+        new_page.* = page_mod.Page.init(state.alloc, ctx_use, "about:blank") catch {
+            sendError(state, id, -32000, "out of memory");
+            return;
+        };
         tp.* = .{
-            .page = page_mod.Page.init(state.alloc, ctx_use, "about:blank") catch {
-                sendError(state, id, -32000, "out of memory");
-                return;
-            },
+            .page = new_page,
             .session_id = sid,
             .target_id = tid,
             .target_num = num,
@@ -559,7 +608,7 @@ fn handleMethod(state: *State, id: std.json.Value, method: []const u8, params: s
         state.by_target.put(tid, tp) catch {};
         state.by_session.put(sid, tp) catch {};
         state.active = tp;
-        state.page = &tp.page;
+        state.page = tp.page;
         state.session_id = sid;
         if (url.len > 0 and !eql(u8, url, "about:blank")) {
             state.page.goto(url) catch |err| {
@@ -589,7 +638,7 @@ fn handleMethod(state: *State, id: std.json.Value, method: []const u8, params: s
         if (want_target.len > 0) {
             if (state.by_target.get(want_target)) |tp| {
                 state.active = tp;
-                state.page = &tp.page;
+                state.page = tp.page;
                 state.session_id = tp.session_id;
             }
         }

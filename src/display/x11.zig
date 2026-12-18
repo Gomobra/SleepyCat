@@ -1,6 +1,7 @@
 const std = @import("std");
 const page_mod = @import("../browser/page.zig");
 const input = @import("input.zig");
+const cdp = @import("../server/cdp.zig");
 
 const Z3 = [_]u8{ 0, 0, 0 };
 
@@ -299,12 +300,24 @@ fn renderFrame(g: *Gui) !void {
     }
 }
 
-pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, height: u32) !void {
+const CdpArgs = struct { gpa: std.mem.Allocator, io: std.Io, port: u16 };
+fn cdpMain(a: CdpArgs) void {
+    cdp.serve(a.gpa, a.io, a.port) catch {};
+}
+fn startCdp(alloc: std.mem.Allocator, io: std.Io, port: u16, page: *page_mod.Page, ctx: *page_mod.Context) !void {
+    cdp.setAdopted(page, ctx);
+    const t = try std.Thread.spawn(.{}, cdpMain, .{CdpArgs{ .gpa = alloc, .io = io, .port = port }});
+    t.detach();
+}
+
+pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, height: u32, cdp_port: ?u16) !void {
     var ctx = try page_mod.Context.init(alloc, io);
-    var page = try page_mod.Page.init(alloc, &ctx, url);
+    const page = try alloc.create(page_mod.Page);
+    page.* = try page_mod.Page.init(alloc, &ctx, url);
     try page.setViewport(width, height);
     try page.goto(url);
     _ = try page.ensureEngine();
+    if (cdp_port) |p| startCdp(alloc, io, p, page, &ctx) catch {};
     const disp_str = envStr("DISPLAY") orelse ":0";
     const disp = parseDisplay(disp_str) orelse return error.InvalidDisplay;
     const conn = connectOnce(alloc, io, disp, .{ .name = "", .data = "" }) catch |e| blk: {
@@ -358,11 +371,17 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, he
     try w16(&req, alloc, 2);
     try w32(&req, alloc, window_id);
     try conn.send(req.items);
-    var g = Gui{ .alloc = alloc, .conn = conn, .page = &page, .window_id = window_id, .gc_id = gc_id };
-    try renderFrame(&g);
+    var g = Gui{ .alloc = alloc, .conn = conn, .page = page, .window_id = window_id, .gc_id = gc_id };
+    {
+        page_mod.guiLock();
+        defer page_mod.guiUnlock();
+        try renderFrame(&g);
+    }
     var pkt: [32]u8 = undefined;
     while (true) {
         conn.reader.interface.readSliceAll(&pkt) catch break;
+        page_mod.guiLock();
+        defer page_mod.guiUnlock();
         switch (pkt[0]) {
             1, 35...255 => try conn.skipExtra(&pkt),
             0 => continue,
@@ -371,10 +390,10 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, he
                 const state = std.mem.readInt(u16, pkt[28..][0..2], .little);
                 const ks = conn.keysymFor(kc, state);
                 if (ks == 0xFF08) {
-                    input.backspace(alloc, &page);
+                    input.backspace(alloc, page);
                     try renderFrame(&g);
                 } else if (ks >= 32 and ks != 0x7F) {
-                    input.appendText(alloc, &page, ks);
+                    input.appendText(alloc, page, ks);
                     try renderFrame(&g);
                 }
             },
@@ -384,7 +403,7 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, he
                 const y: f64 = @floatFromInt(std.mem.readInt(i16, pkt[26..][0..2], .little));
                 if (page.elementAtPoint(x, y)) |hit| {
                     _ = page.dispatchOnNode(hit, "mousedown", true);
-                    if (hit.kind == .element and (std.mem.eql(u8, hit.tag, "input") or std.mem.eql(u8, hit.tag, "textarea"))) input.focusElement(alloc, &page, hit);
+                    if (hit.kind == .element and (std.mem.eql(u8, hit.tag, "input") or std.mem.eql(u8, hit.tag, "textarea"))) input.focusElement(alloc, page, hit);
                     page.pumpWorkers();
                     try renderFrame(&g);
                 }

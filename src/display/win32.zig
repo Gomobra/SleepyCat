@@ -4,6 +4,7 @@ const page_mod = @import("../browser/page.zig");
 const dom = @import("../dom/dom.zig");
 const js = @import("../js/engine.zig");
 const input = @import("input.zig");
+const cdp = @import("../server/cdp.zig");
 
 const WNDPROC = *const fn (?*anyopaque, u32, usize, isize) callconv(.winapi) isize;
 const WNDCLASSEXW = extern struct {
@@ -38,6 +39,7 @@ extern "user32" fn CreateWindowExW(u32, [*c]const u16, [*c]const u16, u32, i32, 
 extern "user32" fn ShowWindow(?*anyopaque, i32) callconv(.winapi) i32;
 extern "user32" fn UpdateWindow(?*anyopaque) callconv(.winapi) i32;
 extern "user32" fn GetMessageW(*anyopaque, ?*anyopaque, u32, u32) callconv(.winapi) i32;
+extern "user32" fn PeekMessageW(*anyopaque, ?*anyopaque, u32, u32, u32) callconv(.winapi) i32;
 extern "user32" fn TranslateMessage(*const anyopaque) callconv(.winapi) i32;
 extern "user32" fn DispatchMessageW(*const anyopaque) callconv(.winapi) isize;
 extern "user32" fn DefWindowProcW(?*anyopaque, u32, usize, isize) callconv(.winapi) isize;
@@ -98,10 +100,14 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
     const state = g_state orelse return DefWindowProcW(hwnd, msg, wParam, lParam);
     switch (msg) {
         0x000F => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             renderFrame(state);
             return 0;
         },
         0x0005 => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             const w: u32 = @intCast(lParam & 0xFFFF);
             const h: u32 = @intCast((lParam >> 16) & 0xFFFF);
             if (w > 0 and h > 0) {
@@ -112,6 +118,8 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
             return 0;
         },
         0x0201 => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             const x: f64 = @floatFromInt(@as(i16, @intCast(lParam & 0xFFFF)));
             const y: f64 = @floatFromInt(@as(i16, @intCast((lParam >> 16) & 0xFFFF)));
             if (state.page.elementAtPoint(x, y)) |hit| {
@@ -123,6 +131,8 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
             return 0;
         },
         0x0202 => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             const x: f64 = @floatFromInt(@as(i16, @intCast(lParam & 0xFFFF)));
             const y: f64 = @floatFromInt(@as(i16, @intCast((lParam >> 16) & 0xFFFF)));
             if (state.page.elementAtPoint(x, y)) |hit| {
@@ -134,6 +144,8 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
             return 0;
         },
         0x0200 => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             const x: f64 = @floatFromInt(@as(i16, @intCast(lParam & 0xFFFF)));
             const y: f64 = @floatFromInt(@as(i16, @intCast((lParam >> 16) & 0xFFFF)));
             if (state.page.elementAtPoint(x, y)) |hit| {
@@ -142,6 +154,8 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
             return 0;
         },
         0x0100 => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             if (wParam == 8) {
                 input.backspace(state.alloc, state.page);
                 renderFrame(state);
@@ -149,6 +163,8 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
             return 0;
         },
         0x0102 => {
+            page_mod.guiLock();
+            defer page_mod.guiUnlock();
             const ch: u16 = @intCast(wParam);
             if (ch >= 32 and ch != 127) {
                 input.appendText(state.alloc, state.page, ch);
@@ -164,14 +180,26 @@ fn wndProc(hwnd: ?*anyopaque, msg: u32, wParam: usize, lParam: isize) callconv(.
     }
 }
 
-fn runWindows(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, height: u32) !void {
+const CdpArgs = struct { gpa: std.mem.Allocator, io: std.Io, port: u16 };
+fn cdpMain(a: CdpArgs) void {
+    cdp.serve(a.gpa, a.io, a.port) catch {};
+}
+fn startCdp(alloc: std.mem.Allocator, io: std.Io, port: u16, page: *page_mod.Page, ctx: *page_mod.Context) !void {
+    cdp.setAdopted(page, ctx);
+    const t = try std.Thread.spawn(.{}, cdpMain, .{CdpArgs{ .gpa = alloc, .io = io, .port = port }});
+    t.detach();
+}
+
+fn runWindows(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, height: u32, cdp_port: ?u16) !void {
     var ctx = try page_mod.Context.init(alloc, io);
-    var page = try page_mod.Page.init(alloc, &ctx, url);
+    const page = try alloc.create(page_mod.Page);
+    page.* = try page_mod.Page.init(alloc, &ctx, url);
     try page.setViewport(width, height);
     try page.goto(url);
     _ = try page.ensureEngine();
+    if (cdp_port) |p| startCdp(alloc, io, p, page, &ctx) catch {};
     const state = try alloc.create(GuiState);
-    state.* = .{ .alloc = alloc, .io = io, .page = &page };
+    state.* = .{ .alloc = alloc, .io = io, .page = page };
     g_state = state;
     const class_name = std.unicode.utf8ToUtf16LeStringLiteral("Sleepycat");
     const wc = WNDCLASSEXW{
@@ -195,19 +223,39 @@ fn runWindows(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32,
     state.hwnd = hwnd;
     _ = ShowWindow(hwnd, 5);
     _ = UpdateWindow(hwnd);
+    page_mod.guiLock();
     renderFrame(state);
+    page_mod.guiUnlock();
     var msg_buf: [48]u8 align(8) = undefined;
-    while (true) {
-        const r = GetMessageW(@ptrCast(&msg_buf), null, 0, 0);
-        if (r <= 0) break;
-        _ = TranslateMessage(@ptrCast(&msg_buf));
-        _ = DispatchMessageW(@ptrCast(&msg_buf));
+    if (cdp_port != null) {
+        while (true) {
+            const r = PeekMessageW(@ptrCast(&msg_buf), null, 0, 0, 1);
+            if (r != 0) {
+                if (std.mem.readInt(u32, msg_buf[8..12], .little) == 0x0012) break;
+                _ = TranslateMessage(@ptrCast(&msg_buf));
+                _ = DispatchMessageW(@ptrCast(&msg_buf));
+            } else {
+                if (page_mod.gui_dirty.swap(false, .seq_cst)) {
+                    page_mod.guiLock();
+                    renderFrame(state);
+                    page_mod.guiUnlock();
+                }
+                std.Io.sleep(io, .fromMilliseconds(16), .awake) catch {};
+            }
+        }
+    } else {
+        while (true) {
+            const r = GetMessageW(@ptrCast(&msg_buf), null, 0, 0);
+            if (r <= 0) break;
+            _ = TranslateMessage(@ptrCast(&msg_buf));
+            _ = DispatchMessageW(@ptrCast(&msg_buf));
+        }
     }
 }
 
-pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, height: u32) !void {
+pub fn run(alloc: std.mem.Allocator, io: std.Io, url: []const u8, width: u32, height: u32, cdp_port: ?u16) !void {
     if (builtin.os.tag == .windows) {
-        return runWindows(alloc, io, url, width, height);
+        return runWindows(alloc, io, url, width, height, cdp_port);
     }
     return error.UnsupportedPlatform;
 }

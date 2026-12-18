@@ -109,6 +109,7 @@ pub fn main(min: std.process.Init.Minimal) !void {
         if (args.len < 3) return error.MissingArgument;
         var gw: u32 = 800;
         var gh: u32 = 600;
+        var cdp_port: ?u16 = null;
         var i: usize = 3;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--width") and i + 1 < args.len) {
@@ -117,15 +118,18 @@ pub fn main(min: std.process.Init.Minimal) !void {
             } else if (std.mem.eql(u8, args[i], "--height") and i + 1 < args.len) {
                 gh = std.fmt.parseInt(u32, args[i + 1], 10) catch gh;
                 i += 1;
+            } else if (std.mem.eql(u8, args[i], "--cdp-port") and i + 1 < args.len) {
+                cdp_port = std.fmt.parseInt(u16, args[i + 1], 10) catch null;
+                i += 1;
             }
         }
         const backend_env = if (std.c.getenv("SLEEPYCAT_DISPLAY_BACKEND")) |p| std.mem.span(p) else "";
         if (std.mem.eql(u8, backend_env, "x11")) {
-            try x11.run(gpa, io, args[2], gw, gh);
+            try x11.run(gpa, io, args[2], gw, gh, cdp_port);
         } else if (builtin.os.tag == .windows) {
-            try display.run(gpa, io, args[2], gw, gh);
+            try display.run(gpa, io, args[2], gw, gh, cdp_port);
         } else if (builtin.os.tag == .linux) {
-            try x11.run(gpa, io, args[2], gw, gh);
+            try x11.run(gpa, io, args[2], gw, gh, cdp_port);
         } else return error.UnsupportedPlatform;
         return;
     }
