@@ -32,7 +32,7 @@ jobs:
           mkdir -p /tmp/test262 && tar -xzf /tmp/test262.tar.gz -C /tmp/test262 --strip-components=1
           zig build -Doptimize=ReleaseFast
           mkdir -p dist
-          zig-out/bin/f11 --suite /tmp/test262 --filter test/language/statements/if --limit 200 --min-rate 0.30 --out dist/f11.json
+          zig-out/bin/f11 --suite /tmp/test262 --filter test/language/expressions --limit 300 --min-rate 0.40 --out dist/f11.json
           cat dist/f11.json
       - name: Cross x86_64-linux-gnu
         run: |

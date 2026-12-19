@@ -58,6 +58,8 @@ const Options = struct {
     limit: usize = 0,
     min_rate: f64 = 0.0,
     out: ?[]const u8 = null,
+    one: ?[]const u8 = null,
+    one_out: ?[]const u8 = null,
 };
 
 const Stats = struct {
@@ -65,7 +67,21 @@ const Stats = struct {
     passed: usize = 0,
     failed: usize = 0,
     skipped: usize = 0,
+    max_alloc_mb: f64 = 0,
+    max_rss_mb: f64 = 0,
     failures: std.ArrayList([]const u8) = .empty,
+};
+
+const TestResult = struct {
+    passed: bool,
+    skipped: bool,
+    msg: []const u8,
+};
+
+const Fm = struct {
+    includes: std.ArrayList([]const u8),
+    flags: std.ArrayList([]const u8),
+    negative_throw: bool,
 };
 
 fn readFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -87,11 +103,29 @@ fn collectFiles(io: std.Io, alloc: std.mem.Allocator, dir: []const u8, out: *std
     }
 }
 
-const Fm = struct {
-    includes: std.ArrayList([]const u8),
-    flags: std.ArrayList([]const u8),
-    negative_throw: bool,
-};
+fn normSep(in: []const u8, out: []u8, to_slash: bool) []const u8 {
+    for (in, 0..) |c, i| out[i] = if (to_slash and c == '\\') '/' else if (!to_slash and c == '/') '\\' else c;
+    return out[0..in.len];
+}
+
+fn workFiles(io: std.Io, alloc: std.mem.Allocator, suite: []const u8, opts: Options) ![][]const u8 {
+    const test_root = try std.fs.path.join(alloc, &.{ suite, "test" });
+    var files: std.ArrayList([]const u8) = .empty;
+    try collectFiles(io, alloc, test_root, &files);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (files.items) |path| {
+        if (opts.limit != 0 and out.items.len >= opts.limit) break;
+        if (opts.filter) |f| {
+            var rbuf: [2048]u8 = undefined;
+            var fbuf: [2048]u8 = undefined;
+            const relN = normSep(path[suite.len + 1 ..], &rbuf, true);
+            const fN = normSep(f, &fbuf, true);
+            if (std.mem.indexOf(u8, relN, fN) == null) continue;
+        }
+        try out.append(alloc, path);
+    }
+    return out.toOwnedSlice(alloc);
+}
 
 fn parseFm(meta: []const u8, alloc: std.mem.Allocator) !Fm {
     var f = Fm{ .includes = .empty, .flags = .empty, .negative_throw = false };
@@ -125,9 +159,7 @@ fn splitFrontmatter(src: []const u8) Split {
     const start = std.mem.indexOf(u8, src, "/*---") orelse return .{ .meta = "", .body = src };
     const rest = src[start + 5 ..];
     const end = std.mem.indexOf(u8, rest, "---*/") orelse return .{ .meta = "", .body = src };
-    const meta = rest[0..end];
-    const body = rest[end + 4 ..];
-    return .{ .meta = meta, .body = body };
+    return .{ .meta = rest[0..end], .body = rest[end + 4 ..] };
 }
 
 fn hasInc(f: Fm, name: []const u8) bool {
@@ -164,108 +196,47 @@ fn evalThrows(page: *page_mod.page.Page, code: []const u8) bool {
     return false;
 }
 
-fn normSep(in: []const u8, out: []u8, to_slash: bool) []const u8 {
-        for (in, 0..) |c, i| out[i] = if (to_slash and c == '\\') '/' else if (!to_slash and c == '/') '\\' else c;
-        return out[0..in.len];
+fn executeTest(io: std.Io, peak: *Peak, alloc: std.mem.Allocator, suite: []const u8, harness_dir: []const u8, sta: []const u8, assert_js: []const u8, path: []const u8) !TestResult {
+    var ta = std.heap.ArenaAllocator.init(peak.allocator());
+    defer ta.deinit();
+    const talloc = ta.allocator();
+
+    const src = readFile(io, talloc, path) catch return .{ .passed = false, .skipped = true, .msg = "" };
+    const sf = splitFrontmatter(src);
+    const fm = try parseFm(sf.meta, talloc);
+    for (fm.flags.items) |fl| {
+        if (std.mem.eql(u8, fl, "skip")) return .{ .passed = false, .skipped = true, .msg = "" };
     }
 
-fn runAll(io: std.Io, peak: *Peak, alloc: std.mem.Allocator, suite: []const u8, opts: Options, st: *Stats) void {
-    runTest262(io, peak, alloc, suite, opts, st) catch |err| {
-        std.debug.print("F11 runner error: {s}\n", .{@errorName(err)});
-    };
+    var script: std.ArrayList(u8) = .empty;
+    try script.appendSlice(talloc, Prelude);
+    if (!hasInc(fm, "sta.js")) try script.appendSlice(talloc, sta);
+    if (!hasInc(fm, "assert.js")) try script.appendSlice(talloc, assert_js);
+    for (fm.includes.items) |inc| {
+        if (std.mem.eql(u8, inc, "sta.js") or std.mem.eql(u8, inc, "assert.js")) continue;
+        const hp = resolveInclude(io, alloc, suite, harness_dir, path, inc) catch null orelse return .{ .passed = false, .skipped = true, .msg = "" };
+        const hs = readFile(io, talloc, hp) catch return .{ .passed = false, .skipped = true, .msg = "" };
+        try script.appendSlice(talloc, hs);
+        try script.appendSlice(talloc, "\n");
+    }
+    try script.appendSlice(talloc, sf.body);
+
+    const ctx = try talloc.create(page_mod.page.Context);
+    ctx.* = try page_mod.page.Context.init(talloc, io);
+    const page = try talloc.create(page_mod.page.Page);
+    page.* = try page_mod.page.Page.init(talloc, ctx, "about:blank");
+    try page.loadHtml("<!DOCTYPE html><html><body></body></html>", "about:blank");
+
+    const threw = evalThrows(page, script.items);
+    if (threw == fm.negative_throw) return .{ .passed = true, .skipped = false, .msg = "" };
+    const msg = if (threw) page.last_eval_text else "expected throw";
+    return .{ .passed = false, .skipped = false, .msg = try alloc.dupe(u8, msg) };
 }
 
-fn runTest262(
-    io: std.Io,
-    peak: *Peak,
-    alloc: std.mem.Allocator,
-    suite: []const u8,
-    opts: Options,
-    st: *Stats,
-) !void {
-    const harness_dir = try std.fs.path.join(alloc, &.{ suite, "harness" });
-    const test_root = try std.fs.path.join(alloc, &.{ suite, "test" });
-    var files: std.ArrayList([]const u8) = .empty;
-    try collectFiles(io, alloc, test_root, &files);
-    const sta = try readFile(io, alloc, try std.fs.path.join(alloc, &.{ harness_dir, "sta.js" }));
-    const assert_js = try readFile(io, alloc, try std.fs.path.join(alloc, &.{ harness_dir, "assert.js" }));
-
-    var idx: usize = 0;
-    for (files.items) |path| {
-        idx += 1;
-        if (opts.limit != 0 and st.total >= opts.limit) break;
-        const rel = path[suite.len + 1 ..];
-        if (opts.filter) |f| {
-            var rbuf: [2048]u8 = undefined;
-            var fbuf: [2048]u8 = undefined;
-            const relN = normSep(rel, &rbuf, true);
-            const fN = normSep(f, &fbuf, true);
-            if (std.mem.indexOf(u8, relN, fN) == null) continue;
-        }
-        st.total += 1;
-
-        var ta = std.heap.ArenaAllocator.init(peak.allocator());
-        defer ta.deinit();
-        const talloc = ta.allocator();
-
-        const src = readFile(io, talloc, path) catch {
-            st.skipped += 1;
-            continue;
-        };
-        const sf = splitFrontmatter(src);
-        const fm = try parseFm(sf.meta, talloc);
-        var skip = false;
-        for (fm.flags.items) |fl| {
-            if (std.mem.eql(u8, fl, "skip")) {
-                skip = true;
-                break;
-            }
-        }
-        if (skip) {
-            st.skipped += 1;
-            continue;
-        }
-
-        var script: std.ArrayList(u8) = .empty;
-        try script.appendSlice(talloc, Prelude);
-        if (!hasInc(fm, "sta.js")) try script.appendSlice(talloc, sta);
-        if (!hasInc(fm, "assert.js")) try script.appendSlice(talloc, assert_js);
-        for (fm.includes.items) |inc| {
-            if (std.mem.eql(u8, inc, "sta.js") or std.mem.eql(u8, inc, "assert.js")) continue;
-            const hp = resolveInclude(io, alloc, suite, harness_dir, path, inc) catch null orelse {
-                st.skipped += 1;
-                continue;
-            };
-            const hs = readFile(io, talloc, hp) catch {
-                st.skipped += 1;
-                continue;
-            };
-            try script.appendSlice(talloc, hs);
-            try script.appendSlice(talloc, "\n");
-        }
-        try script.appendSlice(talloc, sf.body);
-
-        const ctx = try talloc.create(page_mod.page.Context);
-        ctx.* = try page_mod.page.Context.init(talloc, io);
-        var page = try talloc.create(page_mod.page.Page);
-        page.* = try page_mod.page.Page.init(talloc, ctx, "about:blank");
-        try page.loadHtml("<!DOCTYPE html><html><body></body></html>", "about:blank");
-
-        const threw = evalThrows(page, script.items);
-        if (threw == fm.negative_throw) {
-            st.passed += 1;
-        } else {
-            st.failed += 1;
-            if (st.failures.items.len < 200) {
-                const msg = if (threw) page.last_eval_text else "expected throw";
-                try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: {s}", .{ rel, msg }));
-            }
-        }
-
-        if (st.total % 500 == 0) {
-            std.debug.print("  ... {d} tests, passed {d}\n", .{ st.total, st.passed });
-        }
-    }
+fn sanitize(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |c| try out.append(alloc, if (c == '\n' or c == '\r') ' ' else c);
+    return out.toOwnedSlice(alloc);
 }
 
 fn peakRssMb(io: std.Io, alloc: std.mem.Allocator) f64 {
@@ -282,9 +253,124 @@ fn peakRssMb(io: std.Io, alloc: std.mem.Allocator) f64 {
     return 0;
 }
 
+fn runSingle(io: std.Io, peak: *Peak, alloc: std.mem.Allocator, suite: []const u8, path: []const u8, out_path: ?[]const u8) !void {
+    const harness_dir = try std.fs.path.join(alloc, &.{ suite, "harness" });
+    const sta = try readFile(io, alloc, try std.fs.path.join(alloc, &.{ harness_dir, "sta.js" }));
+    const assert_js = try readFile(io, alloc, try std.fs.path.join(alloc, &.{ harness_dir, "assert.js" }));
+    const r = try executeTest(io, peak, alloc, suite, harness_dir, sta, assert_js, path);
+    const status = if (r.skipped) "skip" else if (r.passed) "pass" else "fail";
+    const msg = try sanitize(alloc, r.msg);
+    const line = try std.fmt.allocPrint(alloc, "F11ONE {s} {s}\nF11META {d:.3} {d:.3}\n", .{
+        status,
+        msg,
+        @as(f64, @floatFromInt(peak.peak)) / 1048576.0,
+        peakRssMb(io, alloc),
+    });
+    if (out_path) |o| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = o, .data = line });
+    } else {
+        std.debug.print("{s}", .{line});
+    }
+}
+
+const ChildResult = struct { status: []const u8, msg: []const u8, alloc_mb: f64, rss_mb: f64 };
+
+fn parseChild(text: []const u8) ChildResult {
+    var status: []const u8 = "";
+    var msg: []const u8 = "";
+    var alloc_mb: f64 = 0;
+    var rss_mb: f64 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "F11ONE ")) {
+            const rest = line["F11ONE ".len..];
+            const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+            status = rest[0..sp];
+            msg = if (sp < rest.len) rest[sp + 1 ..] else "";
+        } else if (std.mem.startsWith(u8, line, "F11META ")) {
+            var it2 = std.mem.splitScalar(u8, line["F11META ".len..], ' ');
+            alloc_mb = std.fmt.parseFloat(f64, it2.next() orelse "0") catch 0;
+            rss_mb = std.fmt.parseFloat(f64, it2.next() orelse "0") catch 0;
+        }
+    }
+    return .{ .status = status, .msg = msg, .alloc_mb = alloc_mb, .rss_mb = rss_mb };
+}
+
+fn runParent(io: std.Io, alloc: std.mem.Allocator, suite: []const u8, self: []const u8, opts: Options, st: *Stats) !void {
+    const files = try workFiles(io, alloc, suite, opts);
+    const tmp = ".f11_out.tmp";
+    for (files, 0..) |path, i| {
+        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        const argv = [_][]const u8{ self, "--suite", suite, "--one", path, "--one-out", tmp };
+        var child = std.process.spawn(io, .{
+            .argv = &argv,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch |err| {
+            st.total += 1;
+            st.failed += 1;
+            if (st.failures.items.len < 200) try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: spawn {s}", .{ path, @errorName(err) }));
+            continue;
+        };
+        const waited = child.wait(io);
+        if (waited) |_| {
+            const data = readFile(io, alloc, tmp) catch {
+                st.total += 1;
+                st.failed += 1;
+                if (st.failures.items.len < 200) try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: no result (crash/timeout)", .{path}));
+                std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+                continue;
+            };
+            const r = parseChild(data);
+            std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+            st.total += 1;
+            if (r.alloc_mb > st.max_alloc_mb) st.max_alloc_mb = r.alloc_mb;
+            if (r.rss_mb > st.max_rss_mb) st.max_rss_mb = r.rss_mb;
+            if (std.mem.eql(u8, r.status, "pass")) {
+                st.passed += 1;
+            } else if (std.mem.eql(u8, r.status, "skip")) {
+                st.skipped += 1;
+            } else {
+                st.failed += 1;
+                if (st.failures.items.len < 200) {
+                    const msg = if (r.status.len == 0) "no result (crash/timeout)" else r.msg;
+                    try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: {s}", .{ path, msg }));
+                }
+            }
+        } else |err| {
+            child.kill(io);
+            st.total += 1;
+            st.failed += 1;
+            if (st.failures.items.len < 200) try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: wait {s}", .{ path, @errorName(err) }));
+        }
+        if ((i + 1) % 100 == 0) std.debug.print("  ... {d}\n", .{i + 1});
+    }
+}
+
+fn printSummary(io: std.Io, st: *Stats, opts: Options) void {
+    const rate: f64 = if (st.total == 0) 0 else @as(f64, @floatFromInt(st.passed)) / @as(f64, @floatFromInt(@max(1, st.passed + st.failed)));
+    std.debug.print(
+        "F11 test262 total={d} passed={d} failed={d} skipped={d} rate={d:.3} peak_alloc_mb={d:.1} peak_rss_mb={d:.1}\n",
+        .{ st.total, st.passed, st.failed, st.skipped, rate, st.max_alloc_mb, st.max_rss_mb },
+    );
+    if (st.failures.items.len > 0) {
+        const n = @min(st.failures.items.len, 20);
+        for (st.failures.items[0..n]) |f| std.debug.print("  FAIL {s}\n", .{f});
+    }
+    if (opts.out) |o| {
+        const json = std.fmt.allocPrint(std.heap.page_allocator,
+            "{{\"total\":{d},\"passed\":{d},\"failed\":{d},\"skipped\":{d},\"rate\":{d:.4},\"peak_alloc_mb\":{d:.1},\"peak_rss_mb\":{d:.1}}}\n",
+            .{ st.total, st.passed, st.failed, st.skipped, rate, st.max_alloc_mb, st.max_rss_mb },
+        ) catch return;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = o, .data = json }) catch {};
+    }
+    if (st.total == 0) std.process.exit(2);
+    if (rate < opts.min_rate) std.process.exit(1);
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const page_alloc = std.heap.page_allocator;
-    var peak = Peak.init(page_alloc);
     var threaded: std.Io.Threaded = .init(page_alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -307,34 +393,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
             opts.min_rate = try std.fmt.parseFloat(f64, it.next() orelse break);
         } else if (std.mem.eql(u8, arg, "--out")) {
             opts.out = try alloc.dupe(u8, it.next() orelse break);
+        } else if (std.mem.eql(u8, arg, "--one")) {
+            opts.one = try alloc.dupe(u8, it.next() orelse break);
+        } else if (std.mem.eql(u8, arg, "--one-out")) {
+            opts.one_out = try alloc.dupe(u8, it.next() orelse break);
         }
     }
 
     if (opts.suite == null) {
-        std.debug.print("usage: f11 --suite <test262-root> [--filter substr] [--limit n] [--min-rate f] [--out file]\n", .{});
+        std.debug.print("usage: f11 --suite <test262-root> [--filter substr] [--limit n] [--min-rate f] [--out file] | --one <test> [--one-out file]\n", .{});
         std.process.exit(2);
     }
 
-    var st = Stats{ .failures = .empty };
-    const worker = try std.Thread.spawn(.{ .stack_size = 64 * 1024 * 1024 }, runAll, .{ io, &peak, alloc, opts.suite.?, opts, &st });
-    worker.join();
+    if (opts.one) |one| {
+        var peak = Peak.init(page_alloc);
+        try runSingle(io, &peak, alloc, opts.suite.?, one, opts.one_out);
+        return;
+    }
 
-    const rate: f64 = if (st.total == 0) 0 else @as(f64, @floatFromInt(st.passed)) / @as(f64, @floatFromInt(@max(1, st.passed + st.failed)));
-    const rss = peakRssMb(io, alloc);
-    std.debug.print(
-        "F11 test262 total={d} passed={d} failed={d} skipped={d} rate={d:.3} peak_alloc_mb={d:.1} peak_rss_mb={d:.1}\n",
-        .{ st.total, st.passed, st.failed, st.skipped, rate, @as(f64, @floatFromInt(peak.peak)) / 1048576.0, rss },
-    );
-    if (st.failures.items.len > 0) {
-        for (st.failures.items) |f| std.debug.print("  FAIL {s}\n", .{f});
-    }
-    if (opts.out) |o| {
-        const json = try std.fmt.allocPrint(alloc,
-            "{{\"suite\":\"test262\",\"total\":{d},\"passed\":{d},\"failed\":{d},\"skipped\":{d},\"rate\":{d:.4},\"peak_alloc_mb\":{d:.1},\"peak_rss_mb\":{d:.1}}}\n",
-            .{ st.total, st.passed, st.failed, st.skipped, rate, @as(f64, @floatFromInt(peak.peak)) / 1048576.0, rss },
-        );
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = o, .data = json });
-    }
-    if (st.total == 0) std.process.exit(2);
-    if (rate < opts.min_rate) std.process.exit(1);
+    const self = try std.process.executablePathAlloc(io, page_alloc);
+    defer page_alloc.free(self);
+    var st = Stats{ .failures = .empty };
+    try runParent(io, alloc, opts.suite.?, self, opts, &st);
+    printSummary(io, &st, opts);
 }
