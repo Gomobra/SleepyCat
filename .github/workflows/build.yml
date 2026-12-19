@@ -35,17 +35,15 @@ jobs:
           zig build -Doptimize=ReleaseFast
           mkdir -p dist
           echo "== gate: parent isolation if/200 =="
+          set +e
           logP=$(zig-out/bin/f11 --suite "$SUITE" --filter test/language/statements/if --limit 200 --min-rate 0.30 --out dist/f11.json 2>&1); rcP=$?
+          echo "== parent isolation if/200 rc=$rcP =="
+          echo "$logP"
+          { echo '### F11 gate (parent isolation, if/200)'; echo '```'; echo "$logP"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if [ $rcP -ne 0 ]; then
-            echo "== parent isolation FAILED (rc=$rP) =="
-            echo "$logP"
-            { echo '### F11 parent isolation FAILED (if/200)'; echo '```'; echo "$logP"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             echo "$logP" | tail -60 | while IFS= read -r l; do echo "::error::F11-parent $l"; done
-            logI=$(zig-out/bin/f11 --suite "$SUITE" --inproc --filter test/language/statements/if --limit 200 --min-rate 0.30 --out dist/f11-inproc.json 2>&1); rcI=$?
-            echo "$logI"
-            if [ $rcI -ne 0 ]; then echo "$logI" | tail -40 | while IFS= read -r l; do echo "::error::F11-inproc $l"; done; exit 1; fi
-            echo "F11 parent isolation failed on linux; inproc fallback passed (see F11-parent annotations)"
-            exit 0
+            echo "F11 parent isolation gate FAILED (rc=$rcP)"
+            exit 1
           fi
           echo "$logP"
           { echo '### gate (parent isolation, if/200)'; echo '```'; echo "$logP"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
