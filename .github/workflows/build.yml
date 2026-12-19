@@ -47,11 +47,16 @@ jobs:
           fi
           echo "$logP"
           { echo '### gate (parent isolation, if/200)'; echo '```'; echo "$logP"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          echo "== informational: parent isolation expressions/300 =="
-          log2=$(zig-out/bin/f11 --suite "$SUITE" --filter test/language/expressions --limit 300 --min-rate 0.30 --out dist/f11-parent.json 2>&1); rc2=$?
-          echo "$log2"
-          { echo '### parent isolation (informational, expressions/300)'; echo '```'; echo "$log2"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if [ $rc2 -ne 0 ]; then echo "$log2" | tail -30 | while IFS= read -r l; do echo "::warning::F11-parent $l"; done; fi
+          echo "== gate: parent isolation broad test/language/3000 =="
+          logB=$(zig-out/bin/f11 --suite "$SUITE" --filter test/language --limit 3000 --min-rate 0.20 --out dist/f11-broad.json 2>&1); rcB=$?
+          echo "== parent isolation broad/3000 rc=$rcB =="
+          echo "$logB"
+          { echo '### F11 gate (parent isolation, broad test/language/3000)'; echo '```'; echo "$logB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ $rcB -ne 0 ]; then
+            echo "$logB" | tail -60 | while IFS= read -r l; do echo "::error::F11-broad $l"; done
+            echo "F11 broad gate FAILED (rc=$rcB)"
+            exit 1
+          fi
           exit 0
       - name: Cross x86_64-linux-gnu
         run: |
