@@ -1949,6 +1949,11 @@ pub const Page = struct {
     fn installGlobals(self: *Page, e: *js.Engine) !void {
         const g = e.global;
         try g.props.put("__sleepycatBindingCall", .{ .obj = try e.makeNative("__sleepycatBindingCall", 0, bindingNativeFn) });
+        try g.props.put("parent", .{ .obj = g });
+        try g.props.put("top", .{ .obj = g });
+        try g.props.put("self", .{ .obj = g });
+        try g.props.put("window", .{ .obj = g });
+        try g.props.put("opener", .null);
         if (g.props.get("URL")) |uv| {
             if (uv == .obj) {
                 try uv.obj.props.put("createObjectURL", .{ .obj = try e.makeNative("createObjectURL", 1, urlObjectNative) });

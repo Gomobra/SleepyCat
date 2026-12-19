@@ -88,6 +88,16 @@ pub fn build(b: *std.Build) void {
     }
     const f11_step = b.step("f11", "Run test262 conformance harness");
     f11_step.dependOn(&f11_run.step);
+    const wpt_mod = b.createModule(.{
+        .root_source_file = b.path("tests/wpt_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wpt_mod.addImport("page_mod", mod);
+    const wpt = b.addExecutable(.{ .name = "wpt", .root_module = wpt_mod });
+    b.installArtifact(wpt);
+    const wpt_step = b.step("wpt", "Build WPT conformance harness runner");
+    wpt_step.dependOn(&wpt.step);
     const test_no_exec = b.option(bool, "test-no-exec", "Compile tests without running them") orelse false;
     const tests = b.addTest(.{ .root_module = mod });
     const smoke_mod = b.createModule(.{

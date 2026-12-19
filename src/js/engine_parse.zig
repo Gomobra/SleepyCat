@@ -759,15 +759,18 @@ pub const Parser = struct {
                 try self.expect(";");
                 init_stmt = try self.newStmt(.{ .var_decl = .{ .kind = decl_kind, .items = items } });
             } else {
-                const e0 = try self.parseExpression();
+                const save = self.pos;
+                const lhs = try self.parsePostfix();
                 if (self.at("in") or self.at("of")) {
                     const is_of = self.at("of");
                     self.pos += 1;
                     const over = try self.parseAssign();
                     try self.expect(")");
                     const body = try self.parseStatement();
-                    return self.newStmt(.{ .for_inof = .{ .decl = false, .target = e0, .over = over, .body = body, .is_of = is_of, .is_await = is_await_for } });
+                    return self.newStmt(.{ .for_inof = .{ .decl = false, .target = lhs, .over = over, .body = body, .is_of = is_of, .is_await = is_await_for } });
                 }
+                self.pos = save;
+                const e0 = try self.parseExpression();
                 try self.expect(";");
                 init_stmt = try self.newStmt(.{ .expr = e0 });
             }
