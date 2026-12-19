@@ -1527,7 +1527,7 @@ fn civilFromDays(z_in: i64) Civil {
 fn dateParts(ms: f64) struct { civil: Civil, hh: u32, mm: u32, ss: u32, ms: u32, weekday: u32 } {
     var total: i64 = @intFromFloat(@floor(ms));
     const days = @divFloor(total, 86400000);
-    total -= days * 86400000;
+    total = @mod(total, 86400000);
     const civil = civilFromDays(days);
     const hh: u32 = @intCast(@divFloor(total, 3600000));
     total -= @as(i64, hh) * 3600000;
@@ -1552,13 +1552,14 @@ fn dateMethod(e: *Engine, func: *Object, this: Value, args: []const Value) Error
     if (this != .obj or !std.mem.eql(u8, this.obj.kind_tag, "Date")) return e.typeError("this is not a Date object");
     const obj = this.obj;
     var ms = obj.num_val;
-    const p = dateParts(ms);
-    if (std.mem.eql(u8, name, "getTime") or std.mem.eql(u8, name, "valueOf")) return .{ .num = ms };
     if (std.mem.eql(u8, name, "setTime")) {
         ms = try toNumber(e, argAt(args, 0));
         obj.num_val = ms;
         return .{ .num = ms };
     }
+    if (std.math.isNan(ms) or std.math.isInf(ms)) return .{ .num = ms };
+    const p = dateParts(ms);
+    if (std.mem.eql(u8, name, "getTime") or std.mem.eql(u8, name, "valueOf")) return .{ .num = ms };
     if (std.mem.eql(u8, name, "getFullYear") or std.mem.eql(u8, name, "getUTCFullYear")) return .{ .num = @floatFromInt(p.civil.y) };
     if (std.mem.eql(u8, name, "getYear")) return .{ .num = @floatFromInt(p.civil.y - 1900) };
     if (std.mem.eql(u8, name, "getMonth") or std.mem.eql(u8, name, "getUTCMonth")) return .{ .num = @floatFromInt(p.civil.m - 1) };

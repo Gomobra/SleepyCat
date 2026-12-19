@@ -64,6 +64,30 @@ pub fn build(b: *std.Build) void {
     const bench_run = b.addRunArtifact(bench);
     const bench_step = b.step("bench", "Run benchmarks");
     bench_step.dependOn(&bench_run.step);
+    const f11_mod = b.createModule(.{
+        .root_source_file = b.path("tests/f11_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    f11_mod.addImport("page_mod", mod);
+    const f11 = b.addExecutable(.{ .name = "f11", .root_module = f11_mod });
+    b.installArtifact(f11);
+    const f11_run = b.addRunArtifact(f11);
+    const suite_path = b.option([]const u8, "test262", "path to test262 checkout");
+    if (suite_path) |s| {
+        f11_run.addArg("--suite");
+        f11_run.addArg(s);
+    }
+    if (b.option([]const u8, "f11-filter", "test path substring filter")) |s| {
+        f11_run.addArg("--filter");
+        f11_run.addArg(s);
+    }
+    if (b.option(usize, "f11-limit", "max tests to run")) |n| {
+        f11_run.addArg("--limit");
+        f11_run.addArg(b.fmt("{d}", .{n}));
+    }
+    const f11_step = b.step("f11", "Run test262 conformance harness");
+    f11_step.dependOn(&f11_run.step);
     const test_no_exec = b.option(bool, "test-no-exec", "Compile tests without running them") orelse false;
     const tests = b.addTest(.{ .root_module = mod });
     const smoke_mod = b.createModule(.{

@@ -26,6 +26,14 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseFast bench 2>&1 | tee bench.txt
           cat bench.txt
+      - name: F11 test262
+        run: |
+          curl -L --fail -o /tmp/test262.tar.gz https://codeload.github.com/tc39/test262/tar.gz/refs/heads/main
+          mkdir -p /tmp/test262 && tar -xzf /tmp/test262.tar.gz -C /tmp/test262 --strip-components=1
+          zig build -Doptimize=ReleaseFast
+          mkdir -p dist
+          zig-out/bin/f11 --suite /tmp/test262 --filter test/language/statements/if --limit 200 --min-rate 0.30 --out dist/f11.json
+          cat dist/f11.json
       - name: Cross x86_64-linux-gnu
         run: |
           zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast
