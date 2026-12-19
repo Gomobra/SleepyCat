@@ -28,12 +28,21 @@ jobs:
           cat bench.txt
       - name: F11 test262
         run: |
+          set -e
           curl -L --fail -o /tmp/test262.tar.gz https://codeload.github.com/tc39/test262/tar.gz/refs/heads/main
-          mkdir -p /tmp/test262 && tar -xzf /tmp/test262.tar.gz -C /tmp/test262 --strip-components=1
+          rm -rf /tmp/test262-main && mkdir -p /tmp/test262-main && tar -xzf /tmp/test262.tar.gz -C /tmp/test262-main --strip-components=1
+          ls /tmp/test262-main/test | head
           zig build -Doptimize=ReleaseFast
           mkdir -p dist
-          zig-out/bin/f11 --suite /tmp/test262 --filter test/language/expressions --limit 300 --min-rate 0.40 --out dist/f11.json
-          cat dist/f11.json
+          set +e
+          log=$(zig-out/bin/f11 --suite /tmp/test262-main --filter test/language/expressions --limit 300 --min-rate 0.40 --out dist/f11.json 2>&1); rc=$?
+          set -e
+          echo "$log"
+          { echo '```'; echo "$log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ $rc -ne 0 ]; then
+            echo "$log" | tail -40 | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          exit $rc
       - name: Cross x86_64-linux-gnu
         run: |
           zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast
