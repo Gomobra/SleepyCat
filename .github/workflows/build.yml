@@ -22,6 +22,10 @@ jobs:
           zig build -Doptimize=ReleaseFast
           cp zig-out/bin/sleepycat /tmp/sleepycat-linux-x86_64
           zig build test
+      - name: Benchmarks
+        run: |
+          zig build -Doptimize=ReleaseFast bench 2>&1 | tee bench.txt
+          cat bench.txt
       - name: Cross x86_64-linux-gnu
         run: |
           zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseFast

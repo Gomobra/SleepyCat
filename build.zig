@@ -54,6 +54,16 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(exe);
     const run_step = b.step("run", "Run sleepycat");
     run_step.dependOn(&run.step);
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("tests/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addImport("page_mod", mod);
+    const bench = b.addExecutable(.{ .name = "bench", .root_module = bench_mod });
+    const bench_run = b.addRunArtifact(bench);
+    const bench_step = b.step("bench", "Run benchmarks");
+    bench_step.dependOn(&bench_run.step);
     const test_no_exec = b.option(bool, "test-no-exec", "Compile tests without running them") orelse false;
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run unit tests");
