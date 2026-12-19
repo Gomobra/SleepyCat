@@ -59,6 +59,7 @@ jobs:
         run: |
           mkdir -p dist
           cp /tmp/sleepycat-linux-x86_64 /tmp/sleepycat-linux-x86_64-gnu /tmp/sleepycat-aarch64 dist/
+          [ -f bench.txt ] && cp bench.txt dist/ || true
           mv dist/sleepycat-aarch64 dist/sleepycat-linux-aarch64-musl
           (cd dist && sha256sum * > SHA256SUMS && ls -l)
       - uses: actions/upload-artifact@v4
