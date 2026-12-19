@@ -60,6 +60,7 @@ const Options = struct {
     out: ?[]const u8 = null,
     one: ?[]const u8 = null,
     one_out: ?[]const u8 = null,
+    inproc: bool = false,
 };
 
 const Stats = struct {
@@ -348,6 +349,28 @@ fn runParent(io: std.Io, alloc: std.mem.Allocator, suite: []const u8, self: []co
     }
 }
 
+fn runInProcess(io: std.Io, peak: *Peak, alloc: std.mem.Allocator, suite: []const u8, opts: Options, st: *Stats) !void {
+    const harness_dir = try std.fs.path.join(alloc, &.{ suite, "harness" });
+    const sta = try readFile(io, alloc, try std.fs.path.join(alloc, &.{ harness_dir, "sta.js" }));
+    const assert_js = try readFile(io, alloc, try std.fs.path.join(alloc, &.{ harness_dir, "assert.js" }));
+    const files = try workFiles(io, alloc, suite, opts);
+    for (files, 0..) |path, i| {
+        const r = try executeTest(io, peak, alloc, suite, harness_dir, sta, assert_js, path);
+        st.total += 1;
+        if (r.skipped) {
+            st.skipped += 1;
+            continue;
+        }
+        if (r.passed) {
+            st.passed += 1;
+        } else {
+            st.failed += 1;
+            if (st.failures.items.len < 200) try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: {s}", .{ path, r.msg }));
+        }
+        if ((i + 1) % 100 == 0) std.debug.print("  ... {d}\n", .{i + 1});
+    }
+}
+
 fn printSummary(io: std.Io, st: *Stats, opts: Options) void {
     const rate: f64 = if (st.total == 0) 0 else @as(f64, @floatFromInt(st.passed)) / @as(f64, @floatFromInt(@max(1, st.passed + st.failed)));
     std.debug.print(
@@ -397,6 +420,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             opts.one = try alloc.dupe(u8, it.next() orelse break);
         } else if (std.mem.eql(u8, arg, "--one-out")) {
             opts.one_out = try alloc.dupe(u8, it.next() orelse break);
+        } else if (std.mem.eql(u8, arg, "--inproc")) {
+            opts.inproc = true;
         }
     }
 
@@ -408,6 +433,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (opts.one) |one| {
         var peak = Peak.init(page_alloc);
         try runSingle(io, &peak, alloc, opts.suite.?, one, opts.one_out);
+        return;
+    }
+
+    if (opts.inproc) {
+        var peak = Peak.init(page_alloc);
+        var st = Stats{ .failures = .empty };
+        try runInProcess(io, &peak, alloc, opts.suite.?, opts, &st);
+        st.max_alloc_mb = @as(f64, @floatFromInt(peak.peak)) / 1048576.0;
+        st.max_rss_mb = peakRssMb(io, alloc);
+        printSummary(io, &st, opts);
         return;
     }
 
