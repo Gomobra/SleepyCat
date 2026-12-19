@@ -45,6 +45,12 @@ const MinimalHarness =
     \\A("assert_includes", function(hay,needle,m){ asserts++; if(String(hay).indexOf(String(needle))<0) fail(m||"assert_includes"); });
     \\A("assert_not_includes", function(hay,needle,m){ asserts++; if(String(hay).indexOf(String(needle))>=0) fail(m||"assert_not_includes"); });
     \\A("assert_throws_exactly", function(){}) ;
+    \\A("assert_matches", function(hay,re,m){ asserts++; if(!(re.test(String(hay)))) fail(m||"assert_matches"); });
+    \\A("assert_hasOwnProperty", function(o,p,m){ asserts++; if(!Object.prototype.hasOwnProperty.call(o,p)) fail(m||"assert_hasOwnProperty"); });
+    \\A("assert_not_throws", function(fn,m){ asserts++; try{ fn(); }catch(e){ fail(m||"assert_not_throws"); } });
+    \\A("assert_not_deep_equals", function(a,b,m){ asserts++; if(JSON.stringify(a)===JSON.stringify(b)) fail(m||"assert_not_deep_equals"); });
+    \\A("assert_array_equal", globalThis.assert_array_equals);
+    \\A("assert_throws_error", function(fn,m){ asserts++; try{ fn(); }catch(e){ if(!(e instanceof Error)) fail(m||"assert_throws_error"); return; } fail(m||"assert_throws_error"); });
     \\function T(name,fn,timeout){ this.name=name; this.fn=fn; this.timeout=timeout||10000; this.status=3; this.message=""; this.cleanups=[]; }
     \\T.prototype.add_cleanup=function(fn){ this.cleanups.push(fn); };
     \\T.prototype.step=function(fn){ return fn.apply(this,arguments); };
