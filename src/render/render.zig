@@ -575,7 +575,7 @@ fn buildInlineLines(ctx: *Ctx, box: *Box, run_nodes: []const *dom.Node, content_
                 } else {
                     const asc = c.ascent(a.font_size);
                     const desc = c.descent(a.font_size);
-                    const text_h = asc + desc;
+                    const text_h = asc - desc;
                     aa.y = top + (lh - text_h) / 2 + asc;
                 }
                 owned[i] = aa;
@@ -1037,7 +1037,7 @@ const Painter = struct {
                 try self.ctx.glyph_cache.put(key, b);
                 break :blk b;
             };
-            const base_y = baseline - @as(f64, @floatFromInt(bmp.top - @as(i32, @intCast(bmp.h))));
+            const base_y = baseline - @as(f64, @floatFromInt(bmp.top));
             var row: usize = 0;
             while (row < bmp.h) : (row += 1) {
                 const sy_f = base_y + @as(f64, @floatFromInt(row));

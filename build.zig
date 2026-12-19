@@ -66,13 +66,26 @@ pub fn build(b: *std.Build) void {
     bench_step.dependOn(&bench_run.step);
     const test_no_exec = b.option(bool, "test-no-exec", "Compile tests without running them") orelse false;
     const tests = b.addTest(.{ .root_module = mod });
+    const smoke_mod = b.createModule(.{
+        .root_source_file = b.path("tests/render_smoke.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    smoke_mod.addImport("page_mod", mod);
+    const smoke = b.addExecutable(.{ .name = "render_smoke", .root_module = smoke_mod });
+    const smoke_run = b.addRunArtifact(smoke);
+    const smoke_step = b.step("smoke", "Run render smoke test");
+    smoke_step.dependOn(&smoke_run.step);
     const test_step = b.step("test", "Run unit tests");
     if (test_no_exec) {
         b.installArtifact(tests);
+        b.installArtifact(smoke);
         test_step.dependOn(&tests.step);
+        test_step.dependOn(&smoke.step);
         test_step.dependOn(b.getInstallStep());
     } else {
         const test_run = b.addRunArtifact(tests);
         test_step.dependOn(&test_run.step);
+        test_step.dependOn(&smoke_run.step);
     }
 }
