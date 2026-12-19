@@ -9,7 +9,7 @@ const Object = root.Object;
 const Param = root.Param;
 const ClassField = root.ClassField;
 const TokenKind = enum { eof, ident, num, str, regex, template_no_sub, template_head, template_mid, template_tail, punct };
-const Token = struct { kind: TokenKind, text: []const u8 = "", num: f64 = 0, flags: []const u8 = "", newline_before: bool = false };
+const Token = struct { kind: TokenKind, text: []const u8 = "", num: f64 = 0, flags: []const u8 = "", escaped: bool = false, newline_before: bool = false };
 const TemplateCtx = struct { brace_depth: usize = 0 };
 
 pub const Lexer = struct {
@@ -125,6 +125,61 @@ pub const Lexer = struct {
             },
             else => try w.writeByte(c),
         }
+    }
+    fn isIdStartCp(cp: u21) bool {
+        if (cp < 0x80) return std.ascii.isAlphabetic(@intCast(cp)) or cp == '_' or cp == '$';
+        return true;
+    }
+    fn isIdPartCp(cp: u21) bool {
+        if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_' or cp == '$';
+        return true;
+    }
+    fn readIdEscape(self: *Lexer, i: *usize, first: bool) !u21 {
+        var p = i.* + 1;
+        if (p >= self.src.len) return error.Syntax;
+        const c = self.src[p];
+        var cp: u21 = undefined;
+        if (c == 'u') {
+            p += 1;
+            if (p < self.src.len and self.src[p] == '{') {
+                p += 1;
+                const s = p;
+                while (p < self.src.len and self.src[p] != '}') p += 1;
+                if (p >= self.src.len) return error.Syntax;
+                const v = std.fmt.parseInt(u32, self.src[s..p], 16) catch return error.Syntax;
+                p += 1;
+                cp = @intCast(v);
+            } else {
+                if (p + 4 > self.src.len) return error.Syntax;
+                const v = std.fmt.parseInt(u32, self.src[p..p + 4], 16) catch return error.Syntax;
+                p += 4;
+                cp = @intCast(v);
+                if (cp >= 0xD800 and cp <= 0xDBFF and p + 1 < self.src.len and self.src[p] == '\\' and self.src[p + 1] == 'u') {
+                    const save = p;
+                    p += 2;
+                    if (p + 4 <= self.src.len) {
+                        const lo = std.fmt.parseInt(u32, self.src[p..p + 4], 16) catch 0;
+                        if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                            cp = @intCast(0x10000 + (((@as(u32, cp) - 0xD800) << 10) | (lo - 0xDC00)));
+                            p += 4;
+                        } else p = save;
+                    }
+                }
+            }
+        } else if (c == 'x') {
+            p += 1;
+            if (p + 2 > self.src.len) return error.Syntax;
+            const v = std.fmt.parseInt(u32, self.src[p..p + 2], 16) catch return error.Syntax;
+            p += 2;
+            cp = @intCast(v);
+        } else return error.Syntax;
+        if (first) {
+            if (!isIdStartCp(cp)) return error.Syntax;
+        } else {
+            if (!isIdPartCp(cp)) return error.Syntax;
+        }
+        i.* = p;
+        return cp;
     }
     pub fn run(self: *Lexer) Error!void {
         if (std.mem.startsWith(u8, self.src, "#!")) {
@@ -261,18 +316,53 @@ pub const Lexer = struct {
                 try self.push(.{ .kind = .num, .text = raw, .num = v });
                 continue;
             }
-            if (std.ascii.isAlphabetic(c) or c == '_' or c == '$' or c >= 0x80 or
+            if (std.ascii.isAlphabetic(c) or c == '_' or c == '$' or c >= 0x80 or c == '\\' or
                 (c == '#' and self.pos + 1 < self.src.len and (std.ascii.isAlphabetic(self.src[self.pos + 1]) or self.src[self.pos + 1] == '_')))
             {
                 const start = self.pos;
-                if (c == '#') self.pos += 1;
-                while (self.pos < self.src.len) {
-                    const ch = self.src[self.pos];
-                    if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$' or ch >= 0x80) {
-                        self.pos += 1;
+                if (c == '#') {
+                    self.pos += 1;
+                    while (self.pos < self.src.len and (std.ascii.isAlphanumeric(self.src[self.pos]) or self.src[self.pos] == '_' or self.src[self.pos] == '$' or self.src[self.pos] >= 0x80)) self.pos += 1;
+                    try self.push(.{ .kind = .ident, .text = self.src[start..self.pos] });
+                    continue;
+                }
+                var p = self.pos;
+                var first = true;
+                var any_esc = false;
+                while (p < self.src.len) {
+                    const ch = self.src[p];
+                    if (ch == '\\') {
+                        _ = try self.readIdEscape(&p, first);
+                        any_esc = true;
+                        first = false;
+                    } else if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$' or ch >= 0x80) {
+                        if (first and std.ascii.isDigit(ch)) return error.Syntax;
+                        p += 1;
+                        first = false;
                     } else break;
                 }
-                try self.push(.{ .kind = .ident, .text = self.src[start..self.pos] });
+                if (!any_esc) {
+                    self.pos = p;
+                    try self.push(.{ .kind = .ident, .text = self.src[start..p] });
+                } else {
+                    var buf: std.Io.Writer.Allocating = .init(self.alloc);
+                    const w = &buf.writer;
+                    var q = start;
+                    first = true;
+                    while (q < p) {
+                        const ch = self.src[q];
+                        if (ch == '\\') {
+                            const cp = try self.readIdEscape(&q, first);
+                            try w.print("{u}", .{cp});
+                        } else {
+                            try w.writeByte(ch);
+                            q += 1;
+                        }
+                        first = false;
+                    }
+                    self.pos = p;
+                    try self.push(.{ .kind = .ident, .text = try buf.toOwnedSlice(), .escaped = true });
+                }
                 continue;
             }
             var matched = false;
@@ -414,7 +504,25 @@ pub const Parser = struct {
     }
     fn at(self: *Parser, text: []const u8) bool {
         const t = self.cur();
-        return (t.kind == .punct or t.kind == .ident) and std.mem.eql(u8, t.text, text);
+        return !t.escaped and (t.kind == .punct or t.kind == .ident) and std.mem.eql(u8, t.text, text);
+    }
+    fn isReservedWord(text: []const u8) bool {
+        return std.StaticStringMap(void).initComptime(.{
+            .{ "break", {} }, .{ "case", {} }, .{ "catch", {} }, .{ "class", {} }, .{ "const", {} },
+            .{ "continue", {} }, .{ "debugger", {} }, .{ "default", {} }, .{ "delete", {} },
+            .{ "do", {} }, .{ "else", {} }, .{ "enum", {} }, .{ "export", {} }, .{ "extends", {} },
+            .{ "false", {} }, .{ "finally", {} }, .{ "for", {} }, .{ "function", {} }, .{ "if", {} },
+            .{ "import", {} }, .{ "in", {} }, .{ "instanceof", {} }, .{ "new", {} }, .{ "null", {} },
+            .{ "return", {} }, .{ "super", {} }, .{ "switch", {} }, .{ "this", {} }, .{ "throw", {} },
+            .{ "true", {} }, .{ "try", {} }, .{ "typeof", {} }, .{ "var", {} }, .{ "void", {} },
+            .{ "while", {} }, .{ "with", {} },
+        }).has(text);
+    }
+    fn bindingIdent(self: *Parser) Error![]const u8 {
+        if (!self.atKind(.ident)) return error.Syntax;
+        const t = self.cur();
+        if (isReservedWord(t.text)) return error.Syntax;
+        return t.text;
     }
     fn atKind(self: *Parser, k: TokenKind) bool {
         return self.cur().kind == k;
@@ -476,7 +584,7 @@ pub const Parser = struct {
                     try list.append(self.alloc, .{ .pattern = pat, .rest = true });
                 } else {
                     if (!self.atKind(.ident)) return error.Syntax;
-                    try list.append(self.alloc, .{ .name = self.cur().text, .rest = true });
+                    try list.append(self.alloc, .{ .name = try self.bindingIdent(), .rest = true });
                     self.pos += 1;
                 }
                 break;
@@ -488,7 +596,7 @@ pub const Parser = struct {
                 try list.append(self.alloc, .{ .pattern = pat, .default = def });
             } else {
                 if (!self.atKind(.ident)) return error.Syntax;
-                const name = self.cur().text;
+                const name = try self.bindingIdent();
                 self.pos += 1;
                 var def: ?*Expr = null;
                 if (self.eat("=")) def = try self.parseAssign();
@@ -514,7 +622,7 @@ pub const Parser = struct {
                 item.pattern = try self.parsePattern();
             } else {
                 if (!self.atKind(.ident)) return error.Syntax;
-                item.name = self.cur().text;
+                item.name = try self.bindingIdent();
                 self.pos += 1;
             }
             if (self.eat("=")) item.init = try self.parseAssign();
@@ -527,6 +635,7 @@ pub const Parser = struct {
     }
     fn parseFunctionRest(self: *Parser, name: []const u8, arrow_allowed: bool) Error!FuncLit {
         _ = arrow_allowed;
+        if (name.len > 0 and isReservedWord(name)) return error.Syntax;
         const params = try self.parseParams();
         if (self.eat("=>")) {
             if (self.at("{")) {
@@ -711,7 +820,7 @@ pub const Parser = struct {
                 if (self.eat("(")) {
                     if (self.at("{") or self.at("[")) catch_param = try self.parsePattern() else {
                         if (!self.atKind(.ident)) return error.Syntax;
-                        catch_param = try self.newExpr(.{ .ident = self.cur().text });
+                        catch_param = try self.newExpr(.{ .ident = try self.bindingIdent() });
                         self.pos += 1;
                     }
                     try self.expect(")");
@@ -769,7 +878,7 @@ pub const Parser = struct {
         try self.expect("class");
         var name: []const u8 = "";
         if (self.atKind(.ident) and !self.at("extends")) {
-            name = self.cur().text;
+            name = try self.bindingIdent();
             self.pos += 1;
         }
         var extends: ?*Expr = null;
@@ -905,7 +1014,7 @@ pub const Parser = struct {
     }
     fn parseArrowRest(self: *Parser, is_async: bool) Error!FuncLit {
         if (self.atKind(.ident) and self.peekAt(1).kind == .punct and std.mem.eql(u8, self.peekAt(1).text, "=>")) {
-            const pname = self.cur().text;
+            const pname = try self.bindingIdent();
             self.pos += 1;
             try self.expect("=>");
             const params = try self.alloc.alloc(Param, 1);
