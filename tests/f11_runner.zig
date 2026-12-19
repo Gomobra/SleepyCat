@@ -298,20 +298,41 @@ fn parseChild(text: []const u8) ChildResult {
     return .{ .status = status, .msg = msg, .alloc_mb = alloc_mb, .rss_mb = rss_mb };
 }
 
+fn diagRun(io: std.Io, alloc: std.mem.Allocator, argv: []const []const u8, tmp: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    var child = std.process.spawn(io, .{ .argv = argv, .stdout = .inherit, .stderr = .inherit }) catch |err| {
+        std.debug.print("F11DIAG rerun spawn failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    const term = child.wait(io) catch |err| {
+        std.debug.print("F11DIAG rerun wait failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    const code: i64 = switch (term) { .exited => |c| @intCast(c), else => -1 };
+    std.debug.print("F11DIAG rerun exit={d}\n", .{code});
+    const data = readFile(io, alloc, tmp) catch "";
+    if (data.len > 0) std.debug.print("F11DIAGOUT {s}", .{data});
+}
+
 fn runParent(io: std.Io, alloc: std.mem.Allocator, suite: []const u8, self: []const u8, opts: Options, st: *Stats) !void {
     const files = try workFiles(io, alloc, suite, opts);
-    const tmp = ".f11_out.tmp";
+    const tmp = if (@import("builtin").os.tag == .linux) "/tmp/f11_out.tmp" else ".f11_out.tmp";
+    var diagged = false;
     for (files, 0..) |path, i| {
         std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
         const argv = [_][]const u8{ self, "--suite", suite, "--one", path, "--one-out", tmp };
         var child = std.process.spawn(io, .{
             .argv = &argv,
             .stdout = .ignore,
-            .stderr = .ignore,
+            .stderr = .inherit,
         }) catch |err| {
             st.total += 1;
             st.failed += 1;
             if (st.failures.items.len < 200) try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: spawn {s}", .{ path, @errorName(err) }));
+            if (!diagged) {
+                diagged = true;
+                diagRun(io, alloc, &argv, tmp);
+            }
             continue;
         };
         const waited = child.wait(io);
@@ -320,6 +341,10 @@ fn runParent(io: std.Io, alloc: std.mem.Allocator, suite: []const u8, self: []co
                 st.total += 1;
                 st.failed += 1;
                 if (st.failures.items.len < 200) try st.failures.append(alloc, try std.fmt.allocPrint(alloc, "{s}: no result (crash/timeout)", .{path}));
+                if (!diagged) {
+                    diagged = true;
+                    diagRun(io, alloc, &argv, tmp);
+                }
                 std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
                 continue;
             };
